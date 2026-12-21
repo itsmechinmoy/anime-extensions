@@ -15,11 +15,15 @@ import aniyomi.lib.voeextractor.VoeExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.awaitSuccess
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
@@ -37,17 +41,12 @@ import okhttp3.Response
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-open class MhdFlix :
-    AnimeHttpLegacySource(),
+@Source
+abstract class MhdFlix :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "MhdFlix"
-
-    override val baseUrl = "https://ww1.mhdflix.com"
-
     private val apiUrl = "https://core.mhdflix.com"
-
-    override val lang = "es"
 
     override val supportsLatest = true
 
@@ -70,6 +69,9 @@ open class MhdFlix :
     private val mediaDetailCache = mutableMapOf<Int, MediaDto>()
 
     companion object {
+        // core.mhdflix.com answers HTTP 500 to the ww2 origin, so keep sending the ww1 one
+        private const val API_ORIGIN = "https://ww1.mhdflix.com"
+
         private const val PREF_LANGUAGE_KEY = "preferred_language"
         private const val PREF_LANGUAGE_DEFAULT = "[LAT]"
         private val LANGUAGE_LIST = arrayOf("[LAT]", "[SUB]", "[CAST]", "[VOSE]")
@@ -98,13 +100,15 @@ open class MhdFlix :
     }
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .add("Origin", baseUrl)
-        .add("Referer", "$baseUrl/")
+        .add("Origin", API_ORIGIN)
+        .add("Referer", "$API_ORIGIN/")
         .add("Accept", "application/json, text/plain, */*")
 
-    override fun popularAnimeRequest(page: Int): Request = apiGet("$apiUrl/api/seo/medias", page)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun popularRequest(page: Int): Request = apiGet("$apiUrl/api/seo/medias", page)
+
+    private fun popularParse(response: Response): AnimesPage {
         val requestedPage = response.request.page
         val now = System.currentTimeMillis()
         val freshEntries = response.parseAs<SeoMediaListResponse>().data
@@ -140,9 +144,11 @@ open class MhdFlix :
         return AnimesPage(animeList, hasNext)
     }
 
-    override fun latestUpdatesRequest(page: Int): Request = apiGet("$apiUrl/api/serie/episode/last?page=$page", page)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    private fun latestRequest(page: Int): Request = apiGet("$apiUrl/api/serie/episode/last?page=$page", page)
+
+    private fun latestParse(response: Response): AnimesPage {
         val requestedPage = response.request.page
         val now = System.currentTimeMillis()
         val payload = response.parseAs<EpisodeListResponse>()
@@ -172,7 +178,9 @@ open class MhdFlix :
         return AnimesPage(animeList, hasNext)
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val params = MhdFlixFilters.getSearchParameters(filters)
         val typeOnly = params.type?.isNotBlank() == true && query.isBlank() && params.genre == null && params.year == null
 
@@ -221,7 +229,7 @@ open class MhdFlix :
         return apiPost(endpoint, page, body)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun searchParse(response: Response): AnimesPage {
         val requestUrl = response.request.url
         val requestedPage = response.request.page
         val typeFilter = requestUrl.queryParameter("typeFilter")?.takeIf { it.isNotBlank() }
@@ -275,23 +283,40 @@ open class MhdFlix :
         return AnimesPage(animeList, hasNext)
     }
 
-    override fun animeDetailsRequest(anime: SAnime): Request {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            updatedAnime = client.newCall(detailsRequest(anime)).awaitSuccess().use(::detailsParse).apply { url = anime.url }
+        }
+        if (fetchEpisodes) {
+            updatedEpisodes = client.newCall(episodesRequest(anime)).awaitSuccess().use(::episodesParse)
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun detailsRequest(anime: SAnime): Request {
         val (_, id) = decodeAnimeUrl(anime.url)
         return apiGet("$apiUrl/api/media/$id")
     }
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun detailsParse(response: Response): SAnime {
         val payload = response.parseAs<MediaDetailResponse>()
         val data = payload.data ?: throw Exception("No se pudo obtener la información del anime")
         return data.toDetailedSAnime()
     }
 
-    override fun episodeListRequest(anime: SAnime): Request {
+    private fun episodesRequest(anime: SAnime): Request {
         val (_, id) = decodeAnimeUrl(anime.url)
         return apiGet("$apiUrl/api/media/$id")
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    private fun episodesParse(response: Response): List<SEpisode> {
         val payload = response.parseAs<MediaDetailResponse>()
         val details = payload.data ?: return emptyList()
         return if (details.type.equals("movie", true)) {
@@ -301,7 +326,9 @@ open class MhdFlix :
         }
     }
 
-    override fun videoListRequest(episode: SEpisode): Request {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(videoRequest(episode)).awaitSuccess().use(::videosParse).toHosterList()
+
+    private fun videoRequest(episode: SEpisode): Request {
         val (kind, id) = decodeEpisodeUrl(episode.url)
         val endpoint = when (kind) {
             "movie" -> "$apiUrl/api/links/movie/$id"
@@ -310,7 +337,7 @@ open class MhdFlix :
         return apiGet(endpoint)
     }
 
-    override fun videoListParse(response: Response): List<Video> {
+    private fun videosParse(response: Response): List<Video> {
         val payload = response.parseAs<LinksResponse>()
         val uniqueLinks = payload.data.distinctBy { it.link }
         if (uniqueLinks.isEmpty()) return emptyList()

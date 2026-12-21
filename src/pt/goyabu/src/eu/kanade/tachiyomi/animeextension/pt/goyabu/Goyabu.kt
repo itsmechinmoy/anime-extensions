@@ -7,12 +7,17 @@ import aniyomi.lib.bloggerextractor.BloggerExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
@@ -22,6 +27,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Document
@@ -33,15 +39,10 @@ private val DATE_FORMATTER by lazy {
     SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ENGLISH)
 }
 
-class Goyabu :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class Goyabu :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Goyabu"
-
-    override val baseUrl = "https://goyabu.io"
-
-    override val lang = "pt-BR"
 
     override val supportsLatest = true
 
@@ -57,20 +58,31 @@ class Goyabu :
     }
 
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl?s=", headers)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
 
-    override fun popularAnimeSelector() = "article.boxAN a"
+    private fun popularRequest(page: Int) = GET("$baseUrl?s=", headers)
 
-    override fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
+    private fun popularParse(response: Response): AnimesPage {
+        val document = response.useAsJsoup()
+        val animes = document.select(popularAnimeSelector()).map(::popularAnimeFromElement)
+        val hasNextPage = popularAnimeNextPageSelector()?.let { document.selectFirst(it) } != null
+        return AnimesPage(animes, hasNextPage)
+    }
+
+    private fun popularAnimeSelector() = "article.boxAN a"
+
+    private fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
         setUrlWithoutDomain(element.attr("href"))
         title = element.selectFirst("div.title")!!.text()
         thumbnail_url = element.selectFirst("img")?.attr("src")
     }
 
-    override fun popularAnimeNextPageSelector() = null
+    private fun popularAnimeNextPageSelector(): String? = null
 
     // =============================== Latest ===============================
-    override fun latestUpdatesRequest(page: Int): Request {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
+
+    private fun latestRequest(page: Int): Request {
         val url = if (page == 1) {
             "$baseUrl/lancamentos"
         } else {
@@ -79,15 +91,15 @@ class Goyabu :
         return GET(url, headers)
     }
 
-    override fun latestUpdatesSelector() = "article.boxEP a"
+    private fun latestUpdatesSelector() = "article.boxEP a"
 
-    override fun latestUpdatesFromElement(element: Element) = SAnime.create().apply {
+    private fun latestUpdatesFromElement(element: Element) = SAnime.create().apply {
         setUrlWithoutDomain(element.attr("href"))
         title = element.selectFirst("div.title")!!.text()
         thumbnail_url = element.selectFirst("figure")?.attr("data-thumb")
     }
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    private fun latestParse(response: Response): AnimesPage {
         val document = response.useAsJsoup()
         val animes = document.select(latestUpdatesSelector())
             .map(::latestUpdatesFromElement)
@@ -102,17 +114,15 @@ class Goyabu :
         return AnimesPage(animes, hasNextPage)
     }
 
-    override fun latestUpdatesNextPageSelector(): String? = null
-
     // =============================== Search ===============================
     override suspend fun getSearchAnime(
         page: Int,
         query: String,
         filters: AnimeFilterList,
     ): AnimesPage {
-        if (query.startsWith("https://")) {
-            val url = query.toHttpUrl()
-            if (url.host != baseUrl.toHttpUrl().host) {
+        val url = query.toHttpUrlOrNull()
+        if (url != null) {
+            if (url.host != baseUrl.toHttpUrl().host && url.host !in LEGACY_HOSTS) {
                 throw Exception("Unsupported url")
             }
             val searchQuery = if (url.pathSegments.size > 1) {
@@ -131,11 +141,11 @@ class Goyabu :
                 .use(::searchAnimeByIdParse)
         }
 
-        return super.getSearchAnime(page, query, filters)
+        return client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
     }
 
     private fun searchAnimeByIdParse(response: Response): AnimesPage {
-        val details = animeDetailsParse(response.useAsJsoup()).apply {
+        val details = detailsParse(response.useAsJsoup()).apply {
             setUrlWithoutDomain(response.request.url.toString())
             initialized = true
         }
@@ -143,7 +153,7 @@ class Goyabu :
         return AnimesPage(listOf(details), false)
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val url = baseUrl.toHttpUrl().newBuilder()
             .addQueryParameter("s", query)
             .build()
@@ -151,15 +161,38 @@ class Goyabu :
         return GET(url, headers = headers)
     }
 
-    override fun searchAnimeSelector() = popularAnimeSelector()
+    private fun searchParse(response: Response): AnimesPage {
+        val document = response.useAsJsoup()
+        val animes = document.select(searchAnimeSelector()).map(::searchAnimeFromElement)
+        val hasNextPage = document.selectFirst(searchAnimeNextPageSelector()) != null
+        return AnimesPage(animes, hasNextPage)
+    }
 
-    override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
+    private fun searchAnimeSelector() = popularAnimeSelector()
 
-    override fun searchAnimeNextPageSelector() = "div.pagination a:contains(›)"
+    private fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
+
+    private fun searchAnimeNextPageSelector() = "div.pagination a:contains(›)"
 
     // =========================== Anime Details ============================
-    override fun animeDetailsParse(document: Document): SAnime {
-        val doc = getRealDoc(document)
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime = anime, episodes = episodes)
+
+        val document = getRealDoc(client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { it.asJsoup() })
+
+        return SAnimeUpdate(
+            anime = if (fetchDetails) detailsParse(document).apply { url = anime.url } else anime,
+            episodes = if (fetchEpisodes) episodesParse(document) else episodes,
+        )
+    }
+
+    private fun detailsParse(document: Document): SAnime {
+        val doc = document
 
         return SAnime.create().apply {
             setUrlWithoutDomain(doc.location())
@@ -176,8 +209,7 @@ class Goyabu :
     }
 
     // ============================== Episodes ==============================
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val document = getRealDoc(response.useAsJsoup())
+    private fun episodesParse(document: Document): List<SEpisode> {
         val script = document.selectFirst("script:containsData(const allEpisodes)")
             ?: return emptyList()
 
@@ -195,12 +227,10 @@ class Goyabu :
         return episodes.reversed().map { it.toSEpisode() }
     }
 
-    override fun episodeListSelector() = throw UnsupportedOperationException()
-
-    override fun episodeFromElement(element: Element) = throw UnsupportedOperationException()
-
     // ============================ Video Links =============================
-    override fun videoListParse(response: Response): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET(baseUrl + episode.url, headers)).awaitSuccess().use(::videoParse).toHosterList()
+
+    private fun videoParse(response: Response): List<Video> {
         val document = response.useAsJsoup()
 
         return document.select("[data-blogger-url-encrypted]")
@@ -218,10 +248,6 @@ class Goyabu :
         "blogger.com" in url -> bloggerExtractor.videosFromUrl(url, headers)
         else -> emptyList()
     }
-
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -259,6 +285,10 @@ class Goyabu :
 
     companion object {
         const val PREFIX_SEARCH = "path:"
+
+        // Old domains: keep in sync with their deeplink in build.gradle.kts
+        private val LEGACY_HOSTS = setOf("goyabu.to")
+
         private val REGEX_QUALITY by lazy { Regex("""(\d+)p""") }
 
         private const val PREF_QUALITY_KEY = "preferred_quality"

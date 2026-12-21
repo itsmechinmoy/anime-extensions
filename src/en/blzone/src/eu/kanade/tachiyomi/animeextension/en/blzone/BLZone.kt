@@ -12,18 +12,17 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
@@ -32,13 +31,11 @@ import org.jsoup.nodes.Element
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets.UTF_8
 
-class BLZone :
-    AnimeHttpLegacySource(),
+@Source
+abstract class BLZone :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "BLZone"
-    override val baseUrl = "https://blzone.net"
-    override val lang = "en"
     override val supportsLatest = true
 
     private val preferences by getPreferencesLazy()
@@ -70,9 +67,11 @@ class BLZone :
     }
 
     // ---- POPULAR ----
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/trending/", headers)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(GET("$baseUrl/trending/", headers))
+        .await()
+        .use(::popularParse)
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animeList = mutableListOf<SAnime>()
         animeList.addAll(
@@ -94,12 +93,14 @@ class BLZone :
     }
 
     // ---- LATEST ----
-    override fun latestUpdatesRequest(page: Int): Request {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
         val animePageUrl = if (page == 1) "$baseUrl/anime/" else "$baseUrl/anime/page/$page/"
-        return GET(animePageUrl, headers)
+        return client.newCall(GET(animePageUrl, headers))
+            .await()
+            .use(::latestParse)
     }
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    private fun latestParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animeList = document.select(".items.full .item.tvshows")
             .map { latestAnimeFromElement(it) }.toMutableList()
@@ -123,7 +124,9 @@ class BLZone :
     private fun hasNextPage(document: Document): Boolean = document.selectFirst(".pagination span.current + a") != null
 
     // ---- SEARCH ----
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).await().use(::searchParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val typeFilter = filters.filterIsInstance<TypeFilter>().firstOrNull()
         val url = baseUrl.toHttpUrl()
             .newBuilder().apply {
@@ -142,7 +145,7 @@ class BLZone :
         return GET(url.toString(), headers)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun searchParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animeList = document.select(".search-page .result-item article").map { searchAnimeFromElement(it) }
         return AnimesPage(animeList, hasNextPage = hasNextPage(document))
@@ -159,7 +162,28 @@ class BLZone :
     }
 
     // ---- DETAILS ----
-    override fun animeDetailsParse(response: Response): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            client.newCall(GET(baseUrl + anime.url, headers)).await().use { response ->
+                updatedAnime = detailsParse(response).apply { url = anime.url }
+            }
+        }
+        if (fetchEpisodes) {
+            client.newCall(GET(baseUrl + anime.url, headers)).await().use { response ->
+                updatedEpisodes = episodesParse(response)
+            }
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
         val anime = SAnime.create()
         val poster = document.selectFirst(".sheader .poster img")
@@ -179,7 +203,7 @@ class BLZone :
     }
 
     // ---- EPISODES ----
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    private fun episodesParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
         return document.select("#episodes ul.episodios2 > li").map { episodeFromElement(it) }.reversed()
     }
@@ -203,7 +227,7 @@ class BLZone :
     private val voeExtractor by lazy { VoeExtractor(client, headers) }
 
     // ---- VIDEO LIST PARSE ----
-    override fun videoListParse(response: Response): List<Video> {
+    private fun hostersParse(response: Response): List<Hoster> {
         val document = response.asJsoup()
         val serverNames = document.select("#playeroptionsul li span.title").map { it.text() }
         val serverBoxes = document.select(".dooplay_player .source-box").drop(1)
@@ -221,26 +245,17 @@ class BLZone :
             } else {
                 src
             }
-            Video(videoTitle = matchedServerName, videoUrl = videoUrl)
+            Hoster(hosterName = matchedServerName, hosterUrl = videoUrl)
         }
     }
 
     // ---- GET VIDEO LIST ----
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
-        val response = client.newCall(GET(baseUrl + episode.url)).await()
-        val videos = videoListParse(response)
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET(baseUrl + episode.url)).await().use(::hostersParse)
 
-        return coroutineScope {
-            videos.map { video ->
-                async(Dispatchers.IO) {
-                    try {
-                        serverVideoResolver(video.videoUrl)
-                    } catch (e: Exception) {
-                        emptyList()
-                    }
-                }
-            }.awaitAll().flatten()
-        }
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = try {
+        serverVideoResolver(hoster.hosterUrl)
+    } catch (e: Exception) {
+        emptyList()
     }
 
     private fun serverVideoResolver(url: String): List<Video> = when {

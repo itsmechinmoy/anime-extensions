@@ -1,7 +1,8 @@
-import keiyoushi.gradle.extensions.baseVersionCode
-
 plugins {
     alias(kei.plugins.multisrc)
 }
 
-baseVersionCode = 1
+yuzono {
+    baseVersionCode = 2
+    libVersion = "16"
+}

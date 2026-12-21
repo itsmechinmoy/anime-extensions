@@ -3,6 +3,8 @@ package eu.kanade.tachiyomi.animeextension.id.nimegami
 import android.util.Base64
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -10,8 +12,10 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
 import keiyoushi.lib.jsunpacker.JsUnpacker
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.chunkedPairs
 import keiyoushi.utils.parallelFlatMapBlocking
 import kotlinx.serialization.Serializable
@@ -23,37 +27,45 @@ import org.jsoup.nodes.Element
 import uy.kohesive.injekt.injectLazy
 import keiyoushi.lib.synchrony.Deobfuscator as Synchrony
 
-class NimeGami : ParsedAnimeHttpLegacySource() {
-
-    override val name = "NimeGami"
-
-    override val baseUrl = "https://nimegami.id"
-
-    override val lang = "id"
+@Source
+abstract class NimeGami : AniSource() {
 
     override val supportsLatest = true
 
     private val json: Json by injectLazy()
 
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int) = GET(baseUrl)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use { response ->
+        response.asJsoup().toAnimesPage(popularAnimeSelector(), popularAnimeNextPageSelector(), ::popularAnimeFromElement)
+    }
 
-    override fun popularAnimeSelector() = "div.wrapper-2-a > article > a"
+    private fun popularRequest(page: Int) = GET(baseUrl)
 
-    override fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
+    private fun popularAnimeSelector() = "div.wrapper-2-a > article > a"
+
+    private fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
         setUrlWithoutDomain(element.attr("href"))
         thumbnail_url = element.selectFirst("img")!!.attr("data-lazy-src")
         title = element.selectFirst("div.title-post2")!!.text()
     }
 
-    override fun popularAnimeNextPageSelector() = null
+    private fun popularAnimeNextPageSelector(): String? = null
+
+    private fun Document.toAnimesPage(selector: String, nextPageSelector: String?, fromElement: (Element) -> SAnime) = AnimesPage(
+        animes = select(selector).map(fromElement),
+        hasNextPage = nextPageSelector?.let { selectFirst(it) } != null,
+    )
 
     // =============================== Latest ===============================
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/page/$page")
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use { response ->
+        response.asJsoup().toAnimesPage(latestUpdatesSelector(), latestUpdatesNextPageSelector(), ::latestUpdatesFromElement)
+    }
 
-    override fun latestUpdatesSelector() = "div.post article"
+    private fun latestRequest(page: Int) = GET("$baseUrl/page/$page")
 
-    override fun latestUpdatesFromElement(element: Element) = SAnime.create().apply {
+    private fun latestUpdatesSelector() = "div.post article"
+
+    private fun latestUpdatesFromElement(element: Element) = SAnime.create().apply {
         element.selectFirst("h2 > a")!!.let {
             setUrlWithoutDomain(it.attr("href"))
             title = it.text()
@@ -61,7 +73,7 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
         thumbnail_url = element.selectFirst("img")!!.attr("srcset").substringBefore(" ")
     }
 
-    override fun latestUpdatesNextPageSelector() = "ul.pagination > li > a:contains(Next)"
+    private fun latestUpdatesNextPageSelector() = "ul.pagination > li > a:contains(Next)"
 
     // =============================== Search ===============================
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
@@ -82,7 +94,9 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
                 .use(::searchAnimeByIdParse)
         }
 
-        return super.getSearchAnime(page, query, filters)
+        return client.newCall(searchRequest(page, query, filters)).awaitSuccess().use { response ->
+            response.asJsoup().toAnimesPage(searchAnimeSelector(), searchAnimeNextPageSelector(), ::searchAnimeFromElement)
+        }
     }
 
     private fun searchAnimeByIdParse(response: Response): AnimesPage {
@@ -95,16 +109,37 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
     }
 
     // TODO: Add support for search filters
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList) = GET("$baseUrl/page/$page/?s=$query&post_type=post")
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList) = GET("$baseUrl/page/$page/?s=$query&post_type=post")
 
-    override fun searchAnimeSelector() = "div.archive > div > article"
+    private fun searchAnimeSelector() = "div.archive > div > article"
 
-    override fun searchAnimeFromElement(element: Element) = latestUpdatesFromElement(element)
+    private fun searchAnimeFromElement(element: Element) = latestUpdatesFromElement(element)
 
-    override fun searchAnimeNextPageSelector() = latestUpdatesNextPageSelector()
+    private fun searchAnimeNextPageSelector() = latestUpdatesNextPageSelector()
 
     // =========================== Anime Details ============================
-    override fun animeDetailsParse(document: Document) = SAnime.create().apply {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { response ->
+                updatedAnime = animeDetailsParse(response.asJsoup()).apply { url = anime.url }
+            }
+        }
+        if (fetchEpisodes) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { response ->
+                updatedEpisodes = response.asJsoup().select(episodeListSelector()).map(::episodeFromElement).reversed()
+            }
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun animeDetailsParse(document: Document) = SAnime.create().apply {
         setUrlWithoutDomain(document.location())
         thumbnail_url = document.selectFirst("div.coverthumbnail img")!!.attr("src")
         val infosDiv = document.selectFirst("div.info2 > table > tbody")!!
@@ -136,11 +171,9 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
     private fun Element.getInfo(info: String) = selectFirst("tr:has(td.tablex:contains($info))")?.text()?.substringAfter(": ")
 
     // ============================== Episodes ==============================
-    override fun episodeListParse(response: Response) = super.episodeListParse(response).reversed()
+    private fun episodeListSelector() = "div.list_eps_stream > li.select-eps"
 
-    override fun episodeListSelector() = "div.list_eps_stream > li.select-eps"
-
-    override fun episodeFromElement(element: Element) = SEpisode.create().apply {
+    private fun episodeFromElement(element: Element) = SEpisode.create().apply {
         val num = element.attr("id").substringAfterLast("_")
         episode_number = num.toFloatOrNull() ?: 1F
         name = "Episode $num"
@@ -148,7 +181,9 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
     }
 
     // ============================ Video Links =============================
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = videoList(episode).toHosterList()
+
+    private suspend fun videoList(episode: SEpisode): List<Video> {
         val qualities = json.decodeFromString<List<VideoQuality>>(episode.url.b64Decode())
         val episodeIndex = episode.episode_number.toInt() - 1
         var usedBunga = false // to prevent repeating the same request to bunga.nimegami
@@ -182,7 +217,7 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
                     .selectFirst("source[src]")
                     ?.attr("src")
                     ?.let {
-                        listOf(Video(it, "Berkasdrive - $quality", it, headers))
+                        listOf(Video(videoUrl = it, videoTitle = "Berkasdrive - $quality", headers = headers))
                     } ?: emptyList()
             }
 
@@ -201,7 +236,7 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
                     ?.substringAfter("file\":\"", "")
                     ?.substringBefore('"')
                     ?.takeIf(String::isNotBlank)
-                    ?.let { listOf(Video(it, "HXFile - $quality", it, headers)) }
+                    ?.let { listOf(Video(videoUrl = it, videoTitle = "HXFile - $quality", headers = headers)) }
                     ?: emptyList()
             }
 
@@ -235,19 +270,13 @@ class NimeGami : ParsedAnimeHttpLegacySource() {
             ?.let(urlPartRegex::findAll)
             ?.map { it.groupValues[1] }
             ?.chunkedPairs()
-            ?.map { (part, videoUrl) -> Video(videoUrl, "$quality - $part", videoUrl, headers) }
+            ?.map { (part, videoUrl) -> Video(videoUrl = videoUrl, videoTitle = "$quality - $part", headers = headers) }
             ?.toList()
             ?: emptyList()
     }
 
     @Serializable
     data class VideoQuality(val format: String, val url: List<String>)
-
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
-
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
 
     // ============================= Utilities ==============================
     private fun String.b64Decode() = String(Base64.decode(this, Base64.DEFAULT))

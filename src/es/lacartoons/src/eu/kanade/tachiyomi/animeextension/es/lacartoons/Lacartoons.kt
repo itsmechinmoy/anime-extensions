@@ -13,26 +13,26 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.catchingFlatMapBlocking
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.Request
 import okhttp3.Response
 
-class Lacartoons :
-    AnimeHttpLegacySource(),
+@Source
+abstract class Lacartoons :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "LACartoons"
-
-    override val baseUrl = "https://www.lacartoons.com"
-
-    override val lang = "es"
 
     override val supportsLatest = false
 
@@ -56,7 +56,7 @@ class Lacartoons :
         )
     }
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
         val animeDetails = SAnime.create().apply {
             title = document.selectFirst(".subtitulo-serie-seccion")?.ownText() ?: ""
@@ -69,9 +69,11 @@ class Lacartoons :
         return animeDetails
     }
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/?page=$page", headers)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun popularRequest(page: Int) = GET("$baseUrl/?page=$page", headers)
+
+    private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val elements = document.select(".conjuntos-series a")
         val nextPage = document.select(".pagination a[rel=next]").any()
@@ -85,24 +87,43 @@ class Lacartoons :
         return AnimesPage(animeList, nextPage)
     }
 
-    override fun latestUpdatesParse(response: Response) = throw UnsupportedOperationException()
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
 
-    override fun latestUpdatesRequest(page: Int) = throw UnsupportedOperationException()
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val studioFilter = filterList.find { it is StudioFilter } as StudioFilter
 
         return when {
             query.isNotBlank() -> GET("$baseUrl/?utf8=✓&Titulo=$query", headers)
             studioFilter.state != 0 -> GET("$baseUrl/?Categoria_id=${studioFilter.toUriPart()}&page=$page", headers)
-            else -> popularAnimeRequest(page)
+            else -> popularRequest(page)
         }
     }
 
-    override fun searchAnimeParse(response: Response) = popularAnimeParse(response)
+    private fun searchParse(response: Response) = popularParse(response)
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { response ->
+                updatedAnime = detailsParse(response).apply { url = anime.url }
+            }
+        }
+        if (fetchEpisodes) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { response ->
+                updatedEpisodes = episodesParse(response)
+            }
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun episodesParse(response: Response): List<SEpisode> {
         val episodes = mutableListOf<SEpisode>()
         val jsoup = response.asJsoup()
 
@@ -124,7 +145,9 @@ class Lacartoons :
         return episodes.reversed()
     }
 
-    override fun videoListParse(response: Response): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET(baseUrl + episode.url, headers)).awaitSuccess().use(::videoParse).toHosterList()
+
+    private fun videoParse(response: Response): List<Video> {
         val document = response.asJsoup()
         return document.select("iframe").catchingFlatMapBlocking {
             serverVideoResolver(it.attr("src"))

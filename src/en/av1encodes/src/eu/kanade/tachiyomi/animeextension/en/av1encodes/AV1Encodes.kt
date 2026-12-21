@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.en.av1encodes
 
 import android.net.Uri
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -9,9 +10,11 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import keiyoushi.network.get
-import keiyoushi.utils.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMap
 import keiyoushi.utils.parallelMapNotNull
 import keiyoushi.utils.parseAs
@@ -25,16 +28,14 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
-class AV1Encodes : Source() {
-
-    override val name = "AV1Encodes"
-
-    override val lang = "en"
+@keiyoushi.annotation.Source
+abstract class AV1Encodes :
+    AniSource(),
+    ConfigurableAnimeSource {
 
     override val supportsLatest = true
 
-    override var baseUrl: String
-        by preferences.delegate(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)
+    private val preferences by getPreferencesLazy()
 
     private val prefQuality: String
         by preferences.delegate(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)
@@ -42,7 +43,7 @@ class AV1Encodes : Source() {
     private val showTorrent: Boolean
         get() = preferences.getBoolean(PREF_SHOW_TORRENT_KEY, PREF_SHOW_TORRENT_DEFAULT)
 
-    override val client: OkHttpClient = network.client.newBuilder()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this
         .dispatcher(Dispatcher().apply { maxRequestsPerHost = 10 })
         .addInterceptor { chain ->
             val original = chain.request()
@@ -62,7 +63,6 @@ class AV1Encodes : Source() {
                 response
             }
         }
-        .build()
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .set("User-Agent", DESKTOP_UA)
@@ -169,7 +169,7 @@ class AV1Encodes : Source() {
             val contentRoot = doc.selectFirst(
                 "main, #main, #content, .content, [class*='anime-list'], [class*='anime-grid'], " +
                     "[class*='result'], [class*='listing'], [class*='airing'], section.animes",
-            ) ?: doc
+            ) ?: doc.body()
             animes = contentRoot.select("h3").mapNotNull { h3 ->
                 val block = h3.parent() ?: return@mapNotNull null
                 val a = block.selectFirst("a[href*='/anime/']")
@@ -231,7 +231,24 @@ class AV1Encodes : Source() {
 
     override fun getAnimeUrl(anime: SAnime): String = baseUrl + anime.url
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            updatedAnime = detailsParse(anime).apply { url = anime.url }
+        }
+        if (fetchEpisodes) {
+            updatedEpisodes = episodesParse(anime)
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private suspend fun detailsParse(anime: SAnime): SAnime {
         val animeUrl = if (anime.url.startsWith("http")) anime.url else baseUrl + anime.url
         val doc = client.get(animeUrl).useAsJsoup()
         return SAnime.create().apply {
@@ -247,7 +264,7 @@ class AV1Encodes : Source() {
                 ?: extractBg(
                     doc.selectFirst(
                         ".anime-poster, .poster, .anime-hero, [class*='poster'], [class*='hero']",
-                    ) ?: doc,
+                    ) ?: doc.body(),
                 )
 
             description = doc.selectFirst(
@@ -273,7 +290,7 @@ class AV1Encodes : Source() {
 
     override fun getEpisodeUrl(episode: SEpisode): String = baseUrl + episode.url
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun episodesParse(anime: SAnime): List<SEpisode> {
         val animeUrl = if (anime.url.startsWith("http")) anime.url else baseUrl + anime.url
         val doc = client.get(animeUrl).useAsJsoup()
         val slug = anime.url.trim('/').split("/").last { it.isNotBlank() }
@@ -349,7 +366,7 @@ class AV1Encodes : Source() {
 
     // =============================== Hosters ===============================
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val hosters = buildList {
             add(Hoster(hosterName = "Stream", internalData = episode.url))
             add(Hoster(hosterName = "Direct DL", internalData = episode.url))
@@ -368,7 +385,7 @@ class AV1Encodes : Source() {
 
     // =============================== Videos ================================
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val episodeUrl = hoster.internalData
         if (episodeUrl.isBlank()) return emptyList()
 
@@ -614,6 +631,7 @@ class AV1Encodes : Source() {
         return runCatching {
             val url = value.toHttpUrl()
             val host = url.host
+            // Keep in sync with the base URL and mirrors in build.gradle.kts, which the generated class doesn't expose
             val allowed = host == baseUrl.toHttpUrl().host ||
                 host.endsWith("av1encodes.com") ||
                 host.endsWith("animealpha.cc") ||

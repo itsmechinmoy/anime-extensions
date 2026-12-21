@@ -1,0 +1,19 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+yuzono {
+    name = "Jable"
+    versionCode = 5
+    contentWarning = ContentWarning.NSFW
+    libVersion = "16"
+
+    listOf("zh", "en", "ja").forEach {
+        source {
+            lang = it
+            baseUrl = "https://jable.tv"
+        }
+    }
+}

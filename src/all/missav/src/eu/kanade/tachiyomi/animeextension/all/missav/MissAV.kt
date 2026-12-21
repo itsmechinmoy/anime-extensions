@@ -9,17 +9,21 @@ import aniyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
 import keiyoushi.lib.unpacker.Unpacker
-import keiyoushi.utils.AnimeHttpLegacySource
-import keiyoushi.utils.LazyMutable
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.Related
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addListPreference
-import keiyoushi.utils.delegate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
@@ -32,41 +36,37 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
-class MissAV :
-    AnimeHttpLegacySource(),
+@Source
+abstract class MissAV :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "MissAV"
-
-    override val lang = "all"
 
     private val preferences by getPreferencesLazy()
 
-    override var baseUrl: String
-        by preferences.delegate(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)
-
     override val supportsLatest = true
 
-    private var docHeaders by LazyMutable {
-        newHeaders()
-    }
+    override val hasRelatedAnime = true
+    override val relatedAnimeBySearch = true
 
-    private fun newHeaders(): Headers = headers.newBuilder().apply {
-        set("Origin", baseUrl)
-        set("Referer", "$baseUrl/")
-    }.build()
+    // Built on each use, so a change of the mirror preference applies at once
+    private val docHeaders: Headers
+        get() = headers.newBuilder().apply {
+            set("Origin", baseUrl)
+            set("Referer", "$baseUrl/")
+        }.build()
 
-    private var playlistExtractor by LazyMutable {
-        PlaylistUtils(client, docHeaders)
-    }
+    private val playlistExtractor: PlaylistUtils
+        get() = PlaylistUtils(client, docHeaders)
 
     private val m3u8Integration by lazy {
         M3u8Integration(client)
     }
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/en/today-hot?page=$page", docHeaders)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun popularRequest(page: Int) = GET("$baseUrl/en/today-hot?page=$page", docHeaders)
+
+    private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
 
         val entries = document.select("div.thumbnail").map { element ->
@@ -84,11 +84,15 @@ class MissAV :
         return AnimesPage(entries, hasNextPage)
     }
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/en/new?page=$page", docHeaders)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
 
-    override fun latestUpdatesParse(response: Response) = popularAnimeParse(response)
+    private fun latestRequest(page: Int) = GET("$baseUrl/en/new?page=$page", docHeaders)
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun latestParse(response: Response) = popularParse(response)
+
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val url = baseUrl.toHttpUrl().newBuilder().apply {
             val genre = filters.firstInstanceOrNull<GenreList>()?.selected
             if (query.isNotEmpty()) {
@@ -108,7 +112,7 @@ class MissAV :
         return GET(url, docHeaders)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun searchParse(response: Response): AnimesPage {
         val document = response.asJsoup()
 
         if (document.selectFirst("div[x-data*=handleRecommendResponse]") != null) {
@@ -161,31 +165,48 @@ class MissAV :
         }
     }
 
-    override fun relatedAnimeListRequest(anime: SAnime): Request {
+    override suspend fun fetchRelatedAnime(anime: SAnime): List<Related> = client.newCall(relatedRequest(anime)).awaitSuccess().use { response ->
+        listOf(Related("Related", relatedParse(response)))
+    }
+
+    private fun relatedRequest(anime: SAnime): Request {
         val body = MissAvApi.relatedData(getUuid(), anime.url.substringAfterLast("/"))
             .toJsonRequestBody()
 
         return POST(MissAvApi.relatedURL(), docHeaders, body)
     }
 
-    override fun relatedAnimeListParse(response: Response): List<SAnime> {
+    private fun relatedParse(response: Response): List<SAnime> {
         val data = response.body.string().parseAs<List<RelatedResponse>>()
         return data.flatMap { it.toAnimeList() }
     }
 
-    override fun String.stripKeywordForRelatedAnimes(): List<String> = replace(regexSpecialCharacters, " ")
-        .split(regexWhitespace)
-        .map {
-            // remove number only
-            it.replace(regexNumberOnly, "")
-                .lowercase()
-        }
-        // exclude single character
-        .filter { it.length > 1 }
-
     override fun getFilterList() = getFilters()
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) {
+            client.newCall(GET(getAnimeUrl(anime), headers)).awaitSuccess().use(::detailsParse).apply { url = anime.url }
+        } else {
+            anime
+        },
+        episodes = if (fetchEpisodes) {
+            listOf(
+                SEpisode.create().apply {
+                    url = anime.url
+                    name = "Episode"
+                },
+            )
+        } else {
+            episodes
+        },
+    )
+
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
 
         val jpTitle = document.select("div.text-secondary span:contains(title) + span").text()
@@ -223,14 +244,9 @@ class MissAV :
         .joinToString()
         .takeIf(String::isNotBlank)
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = listOf(
-        SEpisode.create().apply {
-            url = anime.url
-            name = "Episode"
-        },
-    )
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET(getEpisodeUrl(episode), headers)).awaitSuccess().use(::videoParse).toHosterList()
 
-    override fun videoListParse(response: Response): List<Video> {
+    private fun videoParse(response: Response): List<Video> {
         val document = response.asJsoup()
 
         val playlists = document.selectFirst("script:containsData(function(p,a,c,k,e,d))")
@@ -254,19 +270,6 @@ class MissAV :
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         screen.addListPreference(
-            key = PREF_DOMAIN_KEY,
-            title = PREF_DOMAIN_TITLE,
-            entries = PREF_DOMAIN_ENTRIES,
-            entryValues = PREF_DOMAIN_ENTRIES,
-            default = PREF_DOMAIN_DEFAULT,
-            summary = "%s",
-        ) {
-            baseUrl = it
-            docHeaders = newHeaders()
-            playlistExtractor = PlaylistUtils(client, docHeaders)
-        }
-
-        screen.addListPreference(
             key = PREF_QUALITY,
             title = PREF_QUALITY_TITLE,
             entries = PREF_QUALITY_ENTRIES,
@@ -277,8 +280,6 @@ class MissAV :
 
         JavCoverFetcher.addPreferenceToScreen(screen)
     }
-
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
 
     private inline fun <reified T> List<*>.firstInstanceOrNull(): T? = filterIsInstance<T>().firstOrNull()
 
@@ -292,11 +293,6 @@ class MissAV :
     }
 
     companion object {
-        private const val PREF_DOMAIN_KEY = "preferred_domain"
-        private const val PREF_DOMAIN_TITLE = "Preferred domain (requires app restart)"
-        private val PREF_DOMAIN_ENTRIES = listOf("https://missav.live", "https://missav.ai", "https://missav.ws")
-        private val PREF_DOMAIN_DEFAULT = PREF_DOMAIN_ENTRIES.first()
-
         private const val PREF_QUALITY = "preferred_quality"
         private const val PREF_QUALITY_TITLE = "Preferred quality"
         private val PREF_QUALITY_ENTRIES = listOf("720p", "480p", "360p")

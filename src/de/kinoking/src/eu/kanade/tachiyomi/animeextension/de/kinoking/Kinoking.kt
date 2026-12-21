@@ -7,18 +7,11 @@ import aniyomi.lib.doodextractor.DoodExtractor
 import aniyomi.lib.voeextractor.VoeExtractor
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
-import eu.kanade.tachiyomi.network.POST
-import eu.kanade.tachiyomi.util.asJsoup
-import okhttp3.FormBody
-import okhttp3.Response
+import keiyoushi.annotation.Source
 import org.jsoup.nodes.Element
 
-class Kinoking :
-    DooPlay(
-        "de",
-        "Kinoking",
-        "https://kinoking.cc",
-    ) {
+@Source
+abstract class Kinoking : DooPlay() {
     companion object {
         private const val PREF_HOSTER_KEY = "preferred_hoster"
         private const val PREF_HOSTER_TITLE = "Standard-Hoster"
@@ -53,38 +46,16 @@ class Kinoking :
     }
 
     // ============================ Video Links =============================
-    override fun videoListParse(response: Response): List<Video> {
-        val players = response.asJsoup().select("li.dooplay_player_option")
+    override suspend fun playerVideoList(player: Element, name: String, pageUrl: String): List<Video> {
+        val link = getPlayerUrl(player) ?: return emptyList()
         val hosterSelection = preferences.getStringSet(PREF_HOSTER_SELECTION_KEY, PREF_HOSTER_SELECTION_DEFAULT)!!
-        return players.flatMap { player ->
-            runCatching {
-                val link = getPlayerUrl(player)
-                getPlayerVideos(link, player, hosterSelection)
-            }.getOrElse { emptyList() }
-        }
-    }
-
-    private fun getPlayerUrl(player: Element): String {
-        val body = FormBody.Builder()
-            .add("action", "doo_player_ajax")
-            .add("post", player.attr("data-post"))
-            .add("nume", player.attr("data-nume"))
-            .add("type", player.attr("data-type"))
-            .build()
-        return client.newCall(POST("$baseUrl/wp-admin/admin-ajax.php", headers, body))
-            .execute()
-            .let { response ->
-                response.body.string()
-                    .substringAfter("\"embed_url\":\"")
-                    .substringBefore("\",")
-                    .replace("\\", "")
-            }
+        return getPlayerVideos(link, hosterSelection)
     }
 
     private val doodExtractor by lazy { DoodExtractor(client) }
     private val voeExtractor by lazy { VoeExtractor(client, headers) }
 
-    private fun getPlayerVideos(link: String, element: Element, hosterSelection: Set<String>): List<Video> = when {
+    private suspend fun getPlayerVideos(link: String, hosterSelection: Set<String>): List<Video> = when {
         link.contains("https://dood") && hosterSelection.contains("dood") -> {
             val quality = "Doodstream"
             val redirect = !link.contains("https://doodstream")
@@ -96,7 +67,7 @@ class Kinoking :
         }
 
         link.contains("filehosted") && hosterSelection.contains("filehosted") -> {
-            listOf(Video(link, "Filehosted", link))
+            listOf(Video(videoUrl = link, videoTitle = "Filehosted"))
         }
 
         else -> null

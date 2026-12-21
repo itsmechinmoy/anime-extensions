@@ -2,14 +2,18 @@ package eu.kanade.tachiyomi.animeextension.es.samatodenvideos
 
 import android.text.Html
 import android.util.Base64
-import eu.kanade.tachiyomi.animesource.AnimeSourceFactory
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.AnimeHttpLegacySource
+import eu.kanade.tachiyomi.network.awaitSuccess
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.bodyString
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -20,47 +24,50 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.time.OffsetDateTime
 
-class SamatoDenVideosFactory : AnimeSourceFactory {
-    override fun createSources() = listOf(SamatoDenVideos())
-}
+@Source
+abstract class SamatoDenVideos : AniSource() {
 
-class SamatoDenVideos : AnimeHttpLegacySource() {
-
-    override val name = "Samato's Den: Videos"
-    override val baseUrl = "https://samatoden.blogspot.com"
-    override val lang = "es"
     override val supportsLatest = false
-    override val versionId = 1
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder()
         .add("Referer", "$baseUrl/")
         .add("Accept", "application/json, text/html, */*")
 
-    override fun popularAnimeRequest(page: Int): Request = GET(feedUrl(page), headers)
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
 
-    override fun popularAnimeParse(response: Response): AnimesPage = parseFeedPage(response.bodyString())
+    private fun popularRequest(page: Int): Request = GET(feedUrl(page), headers)
 
-    override fun latestUpdatesRequest(page: Int) = throw UnsupportedOperationException()
+    private fun popularParse(response: Response): AnimesPage = parseFeedPage(response.bodyString())
 
-    override fun latestUpdatesParse(response: Response) = throw UnsupportedOperationException()
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query)).awaitSuccess().use(::searchParse)
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = GET(feedUrl(page, query = query.trim()), headers)
+    private fun searchRequest(page: Int, query: String): Request = GET(feedUrl(page, query = query.trim()), headers)
 
-    override fun searchAnimeParse(response: Response): AnimesPage = parseFeedPage(response.bodyString())
+    private fun searchParse(response: Response): AnimesPage = parseFeedPage(response.bodyString())
 
-    override fun animeDetailsRequest(anime: SAnime): Request = GET(normalizePostFeedUrl(anime.url), headers)
-
-    override fun animeDetailsParse(response: Response): SAnime = entryToAnime(parseSingleEntry(response.bodyString()))
-
-    override fun episodeListRequest(anime: SAnime): Request = GET(normalizePostFeedUrl(anime.url), headers)
-
-    override fun episodeListParse(response: Response): List<SEpisode> = entryToEpisodes(parseSingleEntry(response.bodyString()))
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+        return client.newCall(GET(normalizePostFeedUrl(anime.url), headers)).awaitSuccess().use { response ->
+            val entry = parseSingleEntry(response.bodyString())
+            SAnimeUpdate(
+                anime = if (fetchDetails) entryToAnime(entry).apply { url = anime.url } else anime,
+                episodes = if (fetchEpisodes) entryToEpisodes(entry) else episodes,
+            )
+        }
+    }
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList()
 
     override fun getEpisodeUrl(episode: SEpisode): String = decodeEpisodePayload(episode.url).videoUrl
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = videosFromEpisode(episode).toHosterList()
+
+    private fun videosFromEpisode(episode: SEpisode): List<Video> {
         val payload = decodeEpisodePayload(episode.url)
         val referer = payload.referer ?: "$baseUrl/"
         val videoHeaders = Headers.Builder()
@@ -71,10 +78,9 @@ class SamatoDenVideos : AnimeHttpLegacySource() {
 
         return listOf(
             Video(
-                payload.videoUrl,
-                episode.name,
-                payload.videoUrl,
-                videoHeaders,
+                videoUrl = payload.videoUrl,
+                videoTitle = episode.name,
+                headers = videoHeaders,
             ),
         )
     }

@@ -1,6 +1,5 @@
 package eu.kanade.tachiyomi.animeextension.en.kickassanime
 
-import android.content.SharedPreferences
 import android.util.Base64
 import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
@@ -19,6 +18,8 @@ import eu.kanade.tachiyomi.animeextension.en.kickassanime.extractors.KickAssAnim
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -26,7 +27,10 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.Related
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parallelCatchingMapNotNull
@@ -41,30 +45,26 @@ import okhttp3.Response
 import uy.kohesive.injekt.injectLazy
 import java.util.Locale
 
-class KickAssAnime :
-    AnimeHttpLegacySource(),
+@Source
+abstract class KickAssAnime :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "KickAssAnime"
-
-    override val baseUrl by lazy { preferences.getString(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)!! }
-
-    private val apiUrl by lazy { "$baseUrl/api/show" }
-
-    override val lang = "en"
+    private val apiUrl: String
+        get() = "$baseUrl/api/show"
 
     override val supportsLatest = true
 
-    private val preferences by getPreferencesLazy {
-        clearBaseUrl()
-    }
+    private val preferences by getPreferencesLazy()
 
     private val json: Json by injectLazy()
 
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int) = GET("$apiUrl/trending?page=$page")
+    private fun popularRequest(page: Int) = GET("$apiUrl/trending?page=$page")
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
+
+    private fun popularParse(response: Response): AnimesPage {
         val data = response.parseAs<PopularResponseDto>()
         val animes = data.result.map(::popularAnimeFromObject)
         val page = response.request.url.queryParameter("page")?.toIntOrNull() ?: 0
@@ -85,13 +85,13 @@ class KickAssAnime :
     }
 
     // ============================== Episodes ==============================
-    private fun episodeListRequest(anime: SAnime, page: Int, lang: String) = GET("$apiUrl${anime.url}/episodes?page=$page&lang=$lang")
+    private fun episodeRequest(anime: SAnime, page: Int, lang: String) = GET("$apiUrl${anime.url}/episodes?page=$page&lang=$lang")
 
-    private suspend fun getEpisodeResponse(anime: SAnime, page: Int, lang: String): EpisodeResponseDto = client.newCall(episodeListRequest(anime, page, lang))
+    private suspend fun getEpisodeResponse(anime: SAnime, page: Int, lang: String): EpisodeResponseDto = client.newCall(episodeRequest(anime, page, lang))
         .awaitSuccess()
         .parseAs()
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun fetchEpisodeList(anime: SAnime): List<SEpisode> {
         // Fetch what languages are available for this anime
         val languages = client.newCall(
             GET("$apiUrl${anime.url}/language"),
@@ -141,17 +141,19 @@ class KickAssAnime :
         return foundEpisodes
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-
     // ============================ Video Links =============================
-    override fun videoListRequest(episode: SEpisode): Request {
+    private fun videoRequest(episode: SEpisode): Request {
         val url = apiUrl + episode.url.replace("/ep-", "/episode/ep-")
         return GET(url)
     }
 
     private val kickAssAnimeExtractor by lazy { KickAssAnimeExtractor(client, json, headers) }
 
-    override fun videoListParse(response: Response): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(videoRequest(episode)).awaitSuccess().use(::videoParse).toHosterList()
+
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = hoster.videoList.orEmpty()
+
+    private fun videoParse(response: Response): List<Video> {
         val videos = response.parseAs<ServersDto>()
         val hosterExclusion = preferences.getStringSet(PREF_HOSTER_EXCLUDE_KEY, PREF_HOSTER_EXCLUDE_DEFAULT)!!
 
@@ -164,9 +166,19 @@ class KickAssAnime :
     // =========================== Anime Details ============================
     override fun getAnimeUrl(anime: SAnime) = "$baseUrl${anime.url}"
 
-    override fun animeDetailsRequest(anime: SAnime) = GET(apiUrl + anime.url)
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) client.newCall(detailsRequest(anime)).awaitSuccess().use(::detailsParse).apply { url = anime.url } else anime,
+        episodes = if (fetchEpisodes) fetchEpisodeList(anime) else episodes,
+    )
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun detailsRequest(anime: SAnime) = GET(apiUrl + anime.url)
+
+    private fun detailsParse(response: Response): SAnime {
         val anime = response.parseAs<AnimeInfoDto>()
         val languages = client.newCall(
             GET("${response.request.url}/language"),
@@ -202,9 +214,16 @@ class KickAssAnime :
         }
     }
 
-    override fun relatedAnimeListRequest(anime: SAnime) = GET(getAnimeUrl(anime))
+    override val hasRelatedAnime = true
 
-    override fun relatedAnimeListParse(response: Response): List<SAnime> {
+    override suspend fun fetchRelatedAnime(anime: SAnime): List<Related> {
+        val animes = client.newCall(relatedRequest(anime)).awaitSuccess().use(::relatedParse)
+        return listOf(Related("Related", animes))
+    }
+
+    private fun relatedRequest(anime: SAnime) = GET(getAnimeUrl(anime))
+
+    private fun relatedParse(response: Response): List<SAnime> {
         val document = response.asJsoup()
         return document.selectFirst("script:containsData(window.KAA)")?.data()?.let {
             kaaReturnRegex.find(it)?.groupValues?.get(1)
@@ -222,23 +241,20 @@ class KickAssAnime :
     }
 
     // =============================== Search ===============================
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-    override fun searchAnimeParse(response: Response) = throw UnsupportedOperationException()
-
-    private fun searchAnimeParse(response: Response, page: Int): AnimesPage {
+    private fun searchParse(response: Response, page: Int): AnimesPage {
         val path = response.request.url.encodedPath
         return if (path.endsWith("api/fsearch") || path.endsWith("/anime")) {
             val data = response.parseAs<SearchResponseDto>()
             val animes = data.result.map(::popularAnimeFromObject)
             AnimesPage(animes, page < data.maxPage)
         } else if (path.endsWith("/recent")) {
-            latestUpdatesParse(response)
+            latestParse(response)
         } else {
-            popularAnimeParse(response)
+            popularParse(response)
         }
     }
 
-    private fun searchAnimeRequest(page: Int, query: String, filters: KickAssAnimeFilters.FilterSearchParams): Request {
+    private fun searchRequest(page: Int, query: String, filters: KickAssAnimeFilters.FilterSearchParams): Request {
         val newHeaders = headers.newBuilder()
             .add("Accept", "application/json, text/plain, */*")
             .add("Content-Type", "application/json")
@@ -273,7 +289,7 @@ class KickAssAnime :
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         if (query.startsWith("https://")) {
             val url = query.toHttpUrl()
-            if (url.host != PREF_DOMAIN_DEFAULT.toHttpUrl().host) {
+            if (url.host != SEARCH_BASE_URL.toHttpUrl().host) {
                 throw Exception("Unsupported url")
             }
             val slug = url.pathSegments.getOrNull(0)?.takeIf(String::isNotBlank)
@@ -287,15 +303,15 @@ class KickAssAnime :
                 .use(::searchAnimeBySlugParse)
         }
         val params = KickAssAnimeFilters.getSearchParameters(filters)
-        return client.newCall(searchAnimeRequest(page, query, params))
+        return client.newCall(searchRequest(page, query, params))
             .awaitSuccess()
             .use { response ->
-                searchAnimeParse(response, page)
+                searchParse(response, page)
             }
     }
 
     private fun searchAnimeBySlugParse(response: Response): AnimesPage {
-        val details = animeDetailsParse(response).apply {
+        val details = detailsParse(response).apply {
             setUrlWithoutDomain(response.request.url.toString())
             initialized = true
         }
@@ -307,13 +323,15 @@ class KickAssAnime :
     override fun getFilterList(): AnimeFilterList = KickAssAnimeFilters.FILTER_LIST
 
     // =============================== Latest ===============================
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
+
+    private fun latestParse(response: Response): AnimesPage {
         val data = response.parseAs<RecentsResponseDto>()
         val animes = data.result.map(::popularAnimeFromObject)
         return AnimesPage(animes, data.hadNext)
     }
 
-    override fun latestUpdatesRequest(page: Int) = GET("$apiUrl/recent?type=all&page=$page")
+    private fun latestRequest(page: Int) = GET("$apiUrl/recent?type=all&page=$page")
 
     // ============================= Utilities ==============================
     private fun String.getLocale(): String = LOCALE.firstOrNull { it.first == this }?.second ?: ""
@@ -337,23 +355,13 @@ class KickAssAnime :
         ).reversed()
     }
 
-    private fun SharedPreferences.clearBaseUrl(): SharedPreferences {
-        if (getString(PREF_DOMAIN_KEY, "")!! in PREF_DOMAIN_ENTRY_VALUES) {
-            return this
-        }
-        edit()
-            .remove(PREF_DOMAIN_KEY)
-            .putString(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)
-            .apply()
-        return this
-    }
-
     companion object {
         // KAA has .lt domain as primary, and others are redirects.
         // This change is necessary as it forces all search traffic to go through primary domain to ensure all domains have searching abilities.
 
         /**
          * Only the primary URL does the search, other domains are redirects to it.
+         * Keep in sync with the default base URL and the deeplink host in build.gradle.kts.
          */
         private const val SEARCH_BASE_URL = "https://kaa.lt"
 
@@ -391,25 +399,6 @@ class KickAssAnime :
         private val PREF_SERVER_DEFAULT = SERVERS[0]
         private val PREF_SERVER_VALUES = SERVERS
 
-        private const val PREF_DOMAIN_KEY = "preferred_domain"
-        private const val PREF_DOMAIN_TITLE = "Preferred domain (requires app restart)"
-
-        // Check domains here: https://kickassanime.cx/
-        private val DOMAINS = listOf(
-            "kaa.lt", // Main site. Other domains are redirects to this site, meaning that any search with these domains fail because of non-existant addresses.
-            "kickass-anime.ru",
-            "kickass-anime.ro",
-            "kaa.to",
-            "kaa.rs",
-            // Removed https://kaa.si as its certificate expired, leading to SSL errors
-        )
-
-        private val PREF_DOMAIN_ENTRIES = DOMAINS.toTypedArray()
-        private val PREF_DOMAIN_ENTRY_VALUES = DOMAINS.map { "https://$it" }.toTypedArray()
-
-        // Default is automatically https://kaa.lt since it's the first in the DOMAINS list above.
-        private val PREF_DOMAIN_DEFAULT = PREF_DOMAIN_ENTRY_VALUES[0]
-
         private const val PREF_HOSTER_EXCLUDE_KEY = "hoster_exclusion"
         private const val PREF_HOSTER_EXCLUDE_TITLE = "Excluded Hosts"
         private val PREF_HOSTER_EXCLUDE_DEFAULT = emptySet<String>()
@@ -417,15 +406,6 @@ class KickAssAnime :
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        ListPreference(screen.context).apply {
-            key = PREF_DOMAIN_KEY
-            title = PREF_DOMAIN_TITLE
-            entries = PREF_DOMAIN_ENTRIES
-            entryValues = PREF_DOMAIN_ENTRY_VALUES
-            setDefaultValue(PREF_DOMAIN_DEFAULT)
-            summary = "%s"
-        }.also(screen::addPreference)
-
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_USE_ENGLISH_KEY
             title = PREF_USE_ENGLISH_TITLE

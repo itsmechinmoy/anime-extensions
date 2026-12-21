@@ -91,6 +91,9 @@ class EpisodeDto(
     val aired: String? = null,
     @SerialName("is_filler") val isFiller: Boolean = false,
     @SerialName("is_recap") val isRecap: Boolean = false,
+    val subbed: Boolean = false,
+    val dubbed: Boolean = false,
+    val description: String? = null,
 )
 
 @Serializable
@@ -113,6 +116,7 @@ class VideoServerDto(
     val dataLink: String? = null,
     val dataType: String? = null,
     val softsub: Boolean = false,
+    val hardsub: Boolean = false,
 )
 
 // ============================ Anime Detail DTOs ===========================
@@ -127,6 +131,12 @@ class FuzzyDateDto(
 class NextAiringEpisodeDto(
     @SerialName("airing_at") val airingAt: String? = null,
     val episode: Int? = null,
+)
+
+@Serializable
+class ExternalSeasonsDto(
+    val tmdb: Int? = null,
+    val tvdb: Int? = null,
 )
 
 @Serializable
@@ -149,6 +159,7 @@ class AnimeDetailDto(
     @SerialName("themoviedb_id") val tmdbId: Int? = null,
     @SerialName("tvdb_id") val tvdbId: Int? = null,
     @SerialName("imdb_id") val imdbId: String? = null,
+    @SerialName("external_seasons") val externalSeasons: ExternalSeasonsDto? = null,
     val title: TitleDto? = null,
     @SerialName("cover_image") private val coverImage: CoverDto? = null,
     @SerialName("banner_image") val bannerImage: String? = null,
@@ -279,6 +290,7 @@ class FlixcloudEmbedDataDto(
     val subtitles: List<FlixcloudSubtitleDto>? = null,
     @SerialName("intro_chapter") private val introChapter: FlixcloudChapterDto? = null,
     @SerialName("outro_chapter") private val outroChapter: FlixcloudChapterDto? = null,
+    @SerialName("thumbnails_vtt") val thumbnailsVtt: String? = null,
 ) {
     fun toSkipTimes(): SkipTimes = SkipTimes(
         introStart = introChapter?.start,

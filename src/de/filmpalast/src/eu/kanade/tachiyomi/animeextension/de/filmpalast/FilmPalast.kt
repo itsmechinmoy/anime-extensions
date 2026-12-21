@@ -7,12 +7,18 @@ import aniyomi.lib.voeextractor.VoeExtractor
 import eu.kanade.tachiyomi.animeextension.de.filmpalast.extractors.EvoloadExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import okhttp3.Headers
 import okhttp3.Request
@@ -20,25 +26,26 @@ import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class FilmPalast :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class FilmPalast :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "FilmPalast"
-
-    override val baseUrl = "https://filmpalast.to"
-
-    override val lang = "de"
 
     override val supportsLatest = true
 
     private val preferences by getPreferencesLazy()
 
-    override fun popularAnimeSelector(): String = "article.liste > a"
+    // ============================== Popular ===============================
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/movies/top/page/$page")
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use { response ->
+        response.asJsoup().toAnimesPage(popularAnimeSelector(), popularAnimeNextPageSelector(), ::popularAnimeFromElement)
+    }
 
-    override fun popularAnimeFromElement(element: Element): SAnime {
+    private fun popularRequest(page: Int): Request = GET("$baseUrl/movies/top/page/$page")
+
+    private fun popularAnimeSelector(): String = "article.liste > a"
+
+    private fun popularAnimeFromElement(element: Element): SAnime {
         val anime = SAnime.create()
         anime.setUrlWithoutDomain(element.attr("href"))
         val file = element.select("img").attr("src")
@@ -47,13 +54,92 @@ class FilmPalast :
         return anime
     }
 
-    override fun popularAnimeNextPageSelector(): String = "a.pageing:contains(vorwärts)"
+    private fun popularAnimeNextPageSelector(): String = "a.pageing:contains(vorwärts)"
 
-    // episodes
+    private fun Document.toAnimesPage(selector: String, nextPageSelector: String?, from: (Element) -> SAnime): AnimesPage = AnimesPage(select(selector).map(from), nextPageSelector?.let { selectFirst(it) } != null)
 
-    override fun episodeListSelector() = throw UnsupportedOperationException()
+    // =============================== Latest ===============================
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use { response ->
+        response.asJsoup().toAnimesPage(latestUpdatesSelector(), latestUpdatesNextPageSelector(), ::latestUpdatesFromElement)
+    }
+
+    private fun latestRequest(page: Int): Request = GET("$baseUrl/page/$page")
+
+    private fun latestUpdatesSelector(): String = "article.liste > a"
+
+    private fun latestUpdatesFromElement(element: Element): SAnime {
+        val anime = SAnime.create()
+        anime.setUrlWithoutDomain(element.attr("href"))
+        val file = element.select("img").attr("src")
+        anime.thumbnail_url = "$baseUrl$file"
+        anime.title = element.attr("title")
+        return anime
+    }
+
+    private fun latestUpdatesNextPageSelector(): String = "a.pageing:contains(vorwärts)"
+
+    // =============================== Search ===============================
+
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use { response ->
+        response.asJsoup().toAnimesPage(searchAnimeSelector(), searchAnimeNextPageSelector(), ::searchAnimeFromElement)
+    }
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val url = "$baseUrl/search/title/$query/$page"
+        return GET(url)
+    }
+
+    private fun searchAnimeFromElement(element: Element): SAnime {
+        val anime = SAnime.create()
+        anime.setUrlWithoutDomain(element.attr("href"))
+        val file = element.select("img").attr("src")
+        anime.thumbnail_url = "$baseUrl$file"
+        anime.title = element.attr("title")
+        return anime
+    }
+
+    private fun searchAnimeNextPageSelector(): String = "a.pageing:contains(vorwärts)"
+
+    private fun searchAnimeSelector(): String = "article.liste > a"
+
+    // =========================== Anime Details ============================
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) {
+            client.newCall(detailsRequest(anime)).awaitSuccess().use { detailsParse(it.asJsoup()) }.apply { url = anime.url }
+        } else {
+            anime
+        },
+        episodes = if (fetchEpisodes) {
+            client.newCall(episodeRequest(anime)).awaitSuccess().use(::episodesParse)
+        } else {
+            episodes
+        },
+    )
+
+    private fun detailsRequest(anime: SAnime): Request = GET(getAnimeUrl(anime), headers)
+
+    private fun detailsParse(document: Document): SAnime {
+        val anime = SAnime.create()
+        val file = document.select("img.cover2").attr("src")
+        anime.thumbnail_url = "$baseUrl$file"
+        anime.title = document.select("h2.bgDark").text()
+        anime.genre = document.select("#detail-content-list > li:nth-child(2) > span").joinToString(", ") { it.text() }
+        anime.description = document.select("#detail-content-list > li:nth-child(3) > span").text()
+        anime.author = document.select("#detail-content-list > li:nth-child(4) > span").joinToString(", ") { it.text() }
+        anime.status = SAnime.COMPLETED
+        return anime
+    }
+
+    private fun episodeRequest(anime: SAnime): Request = GET(getAnimeUrl(anime), headers)
+
+    private fun episodesParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
         val episodeList = mutableListOf<SEpisode>()
         val episode = SEpisode.create()
@@ -64,11 +150,13 @@ class FilmPalast :
         return episodeList.reversed()
     }
 
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
+    // ============================ Video Links =============================
 
-    // Video Extractor
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(videoRequest(episode)).awaitSuccess().use(::videosParse).toHosterList()
 
-    override fun videoListParse(response: Response): List<Video> {
+    private fun videoRequest(episode: SEpisode): Request = GET(getEpisodeUrl(episode), headers)
+
+    private fun videosParse(response: Response): List<Video> {
         val document = response.asJsoup()
         return videosFromElement(document)
     }
@@ -106,7 +194,7 @@ class FilmPalast :
                             ?: return@runCatching null
                         val videoUrl = "https:" + script.substringBefore("'") +
                             script.substringAfter("+ ('xcd").substringBefore("'")
-                        listOf(Video(videoUrl, "Streamtape", videoUrl))
+                        listOf(Video(videoUrl = videoUrl, videoTitle = "Streamtape"))
                     }.getOrNull()
                 }
 
@@ -114,7 +202,7 @@ class FilmPalast :
                     val quality = "Evoload"
                     document.selectFirst("#EvoVid_html5_api")?.attr("src")?.let { videoUrl ->
                         if (videoUrl.contains("EvoStreams")) {
-                            listOf(Video(videoUrl, quality, videoUrl))
+                            listOf(Video(videoUrl = videoUrl, videoTitle = quality))
                         } else {
                             EvoloadExtractor(client).videoFromUrl(url, quality)
                         }
@@ -128,7 +216,7 @@ class FilmPalast :
                         ?.data()
                         ?.let { jsData ->
                             val videoUrl = jsData.substringAfter("{file:\"").substringBefore("\"")
-                            listOf(Video(videoUrl, "WolfStream", videoUrl, headers = headers))
+                            listOf(Video(videoUrl = videoUrl, videoTitle = "WolfStream", headers = headers))
                         }
                 }
 
@@ -144,62 +232,7 @@ class FilmPalast :
         ).reversed()
     }
 
-    override fun videoListSelector() = throw UnsupportedOperationException()
-
-    override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
-
-    // Search
-
-    override fun searchAnimeFromElement(element: Element): SAnime {
-        val anime = SAnime.create()
-        anime.setUrlWithoutDomain(element.attr("href"))
-        val file = element.select("img").attr("src")
-        anime.thumbnail_url = "$baseUrl$file"
-        anime.title = element.attr("title")
-        return anime
-    }
-
-    override fun searchAnimeNextPageSelector(): String = "a.pageing:contains(vorwärts)"
-
-    override fun searchAnimeSelector(): String = "article.liste > a"
-
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
-        val url = "$baseUrl/search/title/$query/$page"
-        return GET(url)
-    }
-
-    // Details
-
-    override fun animeDetailsParse(document: Document): SAnime {
-        val anime = SAnime.create()
-        val file = document.select("img.cover2").attr("src")
-        anime.thumbnail_url = "$baseUrl$file"
-        anime.title = document.select("h2.bgDark").text()
-        anime.genre = document.select("#detail-content-list > li:nth-child(2) > span").joinToString(", ") { it.text() }
-        anime.description = document.select("#detail-content-list > li:nth-child(3) > span").text()
-        anime.author = document.select("#detail-content-list > li:nth-child(4) > span").joinToString(", ") { it.text() }
-        anime.status = SAnime.COMPLETED
-        return anime
-    }
-
-    // Latest
-
-    override fun latestUpdatesNextPageSelector(): String = "a.pageing:contains(vorwärts)"
-
-    override fun latestUpdatesFromElement(element: Element): SAnime {
-        val anime = SAnime.create()
-        anime.setUrlWithoutDomain(element.attr("href"))
-        val file = element.select("img").attr("src")
-        anime.thumbnail_url = "$baseUrl$file"
-        anime.title = element.attr("title")
-        return anime
-    }
-
-    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/page/$page")
-
-    override fun latestUpdatesSelector(): String = "article.liste > a"
-
-    // Preferences
+    // ============================= Preferences =============================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val hosterPref = ListPreference(screen.context).apply {

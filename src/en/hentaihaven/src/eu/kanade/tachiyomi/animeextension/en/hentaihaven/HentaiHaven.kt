@@ -12,11 +12,13 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import keiyoushi.network.get
-import keiyoushi.utils.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addListPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.extractNextJs
 import keiyoushi.utils.firstInstanceOrNull
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
@@ -26,29 +28,28 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-class HentaiHaven :
-    Source(),
+@keiyoushi.annotation.Source
+abstract class HentaiHaven :
+    AniSource(),
     ConfigurableAnimeSource {
 
-    override val name = "HentaiHaven"
-    override val baseUrl = "https://hentaihaven.xxx"
-    override val lang = "en"
     override val supportsLatest = true
 
-    override val client = network.client.newBuilder()
-        .addInterceptor { chain ->
-            val request = chain.request().newBuilder()
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .build()
-            chain.proceed(request)
-        }
-        .build()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addInterceptor { chain ->
+        val request = chain.request().newBuilder()
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .build()
+        chain.proceed(request)
+    }
+
+    private val preferences by getPreferencesLazy()
 
     private val apiHeaders by lazy { headers.newBuilder().add("Referer", "$baseUrl/").build() }
     private val extractor by lazy { OctopusExtractor(client) }
@@ -124,7 +125,24 @@ class HentaiHaven :
         .replace(EPISODE_SUFFIX_REGEX, "")
         .trimEnd('/') + "/"
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            updatedAnime = detailsParse(anime).apply { url = anime.url }
+        }
+        if (fetchEpisodes) {
+            updatedEpisodes = episodesParse(anime)
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private suspend fun detailsParse(anime: SAnime): SAnime {
         val document = client.get(getAnimeUrl(anime)).useAsJsoup()
         return SAnime.create().apply {
             title = document.selectFirst("div[data-watch-primary] h1")!!.text()
@@ -148,7 +166,7 @@ class HentaiHaven :
 
     // ============================== Episodes ==============================
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun episodesParse(anime: SAnime): List<SEpisode> {
         val response = client.get(getAnimeUrl(anime))
         val seriesPath = response.request.url.encodedPath.trimEnd('/')
         val document = response.useAsJsoup()
@@ -188,7 +206,7 @@ class HentaiHaven :
 
     // ============================ Videos =============================
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val episodeUrl = baseUrl + episode.url
         val document = client.get(episodeUrl).useAsJsoup()
 
@@ -208,7 +226,7 @@ class HentaiHaven :
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val playlistUrl = hoster.internalData.substringBefore(DATA_SEPARATOR)
         val episodeUrl = hoster.internalData.substringAfter(DATA_SEPARATOR)
 

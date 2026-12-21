@@ -12,11 +12,16 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.POST
-import keiyoushi.utils.AnimeHttpLegacySource
+import eu.kanade.tachiyomi.network.awaitSuccess
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.toJsonRequestBody
 import kotlinx.serialization.json.Json
@@ -31,15 +36,10 @@ import okhttp3.Headers
 import okhttp3.Request
 import okhttp3.Response
 
-class Kool :
-    AnimeHttpLegacySource(),
+@Source
+abstract class Kool :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Kool"
-
-    override val baseUrl = "https://www.kool.to"
-
-    override val lang = "de"
 
     override val supportsLatest = false
 
@@ -125,7 +125,7 @@ class Kool :
         return jsonData["mhub"]!!.jsonPrimitive.content
     }
 
-    override fun popularAnimeRequest(page: Int): Request {
+    private fun popularRequest(page: Int): Request {
         val mhub = mxhub()
         val tpage = page - 1
         return POST(
@@ -164,7 +164,9 @@ class Kool :
         )
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
+
+    private fun popularParse(response: Response): AnimesPage {
         val responseString = response.body.string()
         return parsePopularAnimeJson(responseString)
     }
@@ -196,7 +198,7 @@ class Kool :
 
     // episodes
 
-    override fun episodeListRequest(anime: SAnime): Request {
+    private fun episodeRequest(anime: SAnime): Request {
         val mhub = mxhub()
         if (anime.url.substringAfter("&type=") == "movie") {
             return POST(
@@ -253,7 +255,7 @@ class Kool :
         }
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    private fun episodeParse(response: Response): List<SEpisode> {
         val responseString = response.body.string()
         val url = response.request.url.toString()
         val type = url.substringAfter("&type=")
@@ -264,6 +266,25 @@ class Kool :
         } else {
             return parseTvPage(url)
         }
+    }
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        val updatedAnime = if (fetchDetails) {
+            client.newCall(detailsRequest(anime)).awaitSuccess().use(::detailsParse).apply { url = anime.url }
+        } else {
+            anime
+        }
+        val updatedEpisodes = if (fetchEpisodes) {
+            client.newCall(episodeRequest(anime)).awaitSuccess().use(::episodeParse)
+        } else {
+            episodes
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
     }
 
     private fun parseMoviePage(url: String): List<SEpisode> {
@@ -305,7 +326,7 @@ class Kool :
 
     // Video Extractor
 
-    override fun videoListRequest(episode: SEpisode): Request {
+    private fun videoRequest(episode: SEpisode): Request {
         val mhub = mxhub()
         val id = episode.url.substringAfter("?id=").substringBefore("&name=")
         val name = java.net.URLDecoder.decode(episode.url.substringAfter("&name=").substringBefore("&type="), "utf-8")
@@ -372,7 +393,9 @@ class Kool :
         }
     }
 
-    override fun videoListParse(response: Response): List<Video> = videosFromElement(response)
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(videoRequest(episode)).awaitSuccess().use(::videoParse).toHosterList()
+
+    private fun videoParse(response: Response): List<Video> = videosFromElement(response)
 
     private fun videosFromElement(response: Response): List<Video> {
         val jsonData = response.body.string()
@@ -389,7 +412,7 @@ class Kool :
 
                 item.jsonObject["url"]!!.jsonPrimitive.content.contains("https://clipboard") && hosterSelection?.contains("clip") == true -> {
                     val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    val video = Video(videoUrl, "Clipboard", videoUrl)
+                    val video = Video(videoUrl = videoUrl, videoTitle = "Clipboard")
                     videoList.add(video)
                 }
 
@@ -416,7 +439,7 @@ class Kool :
 
                 response.request.url.toString().contains("kool-cluster/mediahubmx-resolve.json") -> {
                     val videoUrl = item.jsonObject["url"]!!.jsonPrimitive.content
-                    val video = Video(videoUrl, "TV", videoUrl)
+                    val video = Video(videoUrl = videoUrl, videoTitle = "TV")
                     videoList.add(video)
                 }
             }
@@ -448,7 +471,9 @@ class Kool :
 
     private var tpage: Int = 0
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val mhub = mxhub()
         allquery = query
         tpage = page - 1
@@ -586,7 +611,7 @@ class Kool :
         }
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun searchParse(response: Response): AnimesPage {
         val moviejson = response.body.string()
         val url = response.request.url.toString()
         return parseSearchAnimeJson(moviejson, url)
@@ -660,7 +685,7 @@ class Kool :
 
     // Details
 
-    override fun animeDetailsRequest(anime: SAnime): Request {
+    private fun detailsRequest(anime: SAnime): Request {
         val mhub = mxhub()
         val type = anime.url.substringAfter("&type=")
         if (type == "movie" || type == "series") {
@@ -699,7 +724,7 @@ class Kool :
         }
     }
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun detailsParse(response: Response): SAnime {
         val responseString = response.body.string()
         val url = response.request.url.toString()
         return parseAnimeDetailsParseJson(responseString, url)
@@ -725,12 +750,6 @@ class Kool :
             return anime
         }
     }
-
-    // Latest
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     // Preferences
 

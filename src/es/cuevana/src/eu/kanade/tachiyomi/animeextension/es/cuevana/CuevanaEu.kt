@@ -17,29 +17,33 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.catchingFlatMapBlocking
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import okhttp3.Response
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-class CuevanaEu(override val name: String, override val baseUrl: String) :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class CuevanaEu :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val lang = "es"
 
     override val supportsLatest = false
 
@@ -48,6 +52,9 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
     private val preferences by getPreferencesLazy()
 
     companion object {
+        // Old domains: keep in sync with their deeplink in build.gradle.kts
+        private val LEGACY_HOSTS = setOf("www.cuevana3.eu", "cuevana3.eu")
+
         private const val PREF_LANGUAGE_KEY = "preferred_language"
         private const val PREF_LANGUAGE_DEFAULT = "[LAT]"
         private val LANGUAGE_LIST = arrayOf("[LAT]", "[ENG]", "[CAST]", "[JAP]")
@@ -65,13 +72,9 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
         )
     }
 
-    override fun popularAnimeSelector(): String = ".MovieList .TPostMv .TPost"
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(GET("$baseUrl/peliculas/estrenos/page/$page", headers)).awaitSuccess().use(::popularParse)
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/peliculas/estrenos/page/$page")
-
-    override fun popularAnimeFromElement(element: Element) = throw UnsupportedOperationException()
-
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animeList = mutableListOf<SAnime>()
         val hasNextPage = document.select("nav.navigation > div.nav-links > a.next.page-numbers").any()
@@ -93,9 +96,7 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
         return AnimesPage(animeList, hasNextPage)
     }
 
-    override fun popularAnimeNextPageSelector(): String = "uwu"
-
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    private fun episodesParse(response: Response): List<SEpisode> {
         val episodes = mutableListOf<SEpisode>()
         val document = response.asJsoup()
         if (response.request.url.toString().contains("/ver-serie/")) {
@@ -124,11 +125,9 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
         return episodes.reversed()
     }
 
-    override fun episodeListSelector() = throw UnsupportedOperationException()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET(baseUrl + episode.url, headers)).awaitSuccess().use(::videoParse).toHosterList()
 
-    override fun episodeFromElement(element: Element) = throw UnsupportedOperationException()
-
-    override fun videoListParse(response: Response): List<Video> {
+    private fun videoParse(response: Response): List<Video> {
         val document = response.asJsoup()
         val script = document.selectFirst("script:containsData({\"props\":{\"pageProps\":{)")!!.data()
         val responseJson = json.decodeFromString<AnimeEpisodesList>(script)
@@ -196,10 +195,6 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
         } ?: emptyList()
     }
 
-    override fun videoListSelector() = throw UnsupportedOperationException()
-
-    override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
-
     override fun List<Video>.sortVideos(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
         val server = preferences.getString(PREF_SERVER_KEY, PREF_SERVER_DEFAULT)!!
@@ -214,28 +209,67 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
         ).reversed()
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+        val url = query.toHttpUrlOrNull()
+        if (url != null) {
+            if (url.host != baseUrl.toHttpUrl().host && url.host !in LEGACY_HOSTS) {
+                throw Exception("Unsupported url")
+            }
+            val type = url.pathSegments.getOrNull(0)
+            val slug = url.pathSegments.getOrNull(1)?.takeIf(String::isNotEmpty)
+                ?: throw Exception("Unsupported url")
+            val path = when (type) {
+                "ver-pelicula", "ver-serie" -> "/$type/$slug"
+                "episodio" -> slug.substringBeforeLast("-temporada-", "").takeIf(String::isNotEmpty)?.let { "/ver-serie/$it" }
+                else -> null
+            } ?: throw Exception("Unsupported url")
+            val anime = client.newCall(GET(baseUrl + path, headers)).awaitSuccess().use { response ->
+                detailsParse(response).apply { this.url = path }
+            }
+            return AnimesPage(listOf(anime), false)
+        }
+
+        return client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::popularParse)
+    }
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
 
         return when {
-            query.isNotBlank() -> GET("$baseUrl/search?q=$query", headers)
-            genreFilter.state != 0 -> GET("$baseUrl/${genreFilter.toUriPart()}/page/$page")
-            else -> popularAnimeRequest(page)
+            query.isNotBlank() -> {
+                val url = "$baseUrl/search".toHttpUrl().newBuilder()
+                    .addQueryParameter("q", query)
+                    .build()
+                GET(url, headers)
+            }
+            genreFilter.state != 0 -> GET("$baseUrl/${genreFilter.toUriPart()}/page/$page", headers)
+            else -> GET("$baseUrl/peliculas/estrenos/page/$page", headers)
         }
     }
 
-    override fun searchAnimeParse(response: Response) = popularAnimeParse(response)
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { response ->
+                updatedAnime = detailsParse(response).apply { url = anime.url }
+            }
+        }
+        if (fetchEpisodes) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess().use { response ->
+                updatedEpisodes = episodesParse(response)
+            }
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
 
-    override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
-
-    override fun searchAnimeNextPageSelector(): String = popularAnimeNextPageSelector()
-
-    override fun searchAnimeSelector(): String = popularAnimeSelector()
-
-    override fun animeDetailsParse(document: Document) = throw UnsupportedOperationException()
-
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
         val newAnime = SAnime.create()
         val script = document.selectFirst("script:containsData({\"props\":{\"pageProps\":{)")!!.data()
@@ -262,14 +296,6 @@ class CuevanaEu(override val name: String, override val baseUrl: String) :
 
         return newAnime
     }
-
-    override fun latestUpdatesNextPageSelector() = throw UnsupportedOperationException()
-
-    override fun latestUpdatesFromElement(element: Element) = throw UnsupportedOperationException()
-
-    override fun latestUpdatesRequest(page: Int) = throw UnsupportedOperationException()
-
-    override fun latestUpdatesSelector() = throw UnsupportedOperationException()
 
     override fun getFilterList(): AnimeFilterList = AnimeFilterList(
         AnimeFilter.Header("La busqueda por texto ignora el filtro"),

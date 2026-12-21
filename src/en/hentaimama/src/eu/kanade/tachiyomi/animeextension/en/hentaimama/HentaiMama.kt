@@ -11,8 +11,10 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.get
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -21,7 +23,6 @@ import keiyoushi.utils.tryParse
 import kotlinx.serialization.Serializable
 import okhttp3.FormBody
 import okhttp3.Headers
-import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -29,15 +30,10 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 
-class HentaiMama :
-    AnimeHttpSource(),
+@Source
+abstract class HentaiMama :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "HentaiMama"
-
-    override val baseUrl = "https://hentaimama.io"
-
-    override val lang = "en"
 
     override val supportsLatest = true
 
@@ -74,12 +70,9 @@ class HentaiMama :
 
     // Episodes
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val document = client.get(baseUrl + anime.url).asJsoup()
-        return episodeListFromDocument(document)
-    }
+    private suspend fun fetchEpisodeList(anime: SAnime): List<SEpisode> = episodesParse(client.get(baseUrl + anime.url))
 
-    override fun episodeListParse(response: Response): List<SEpisode> = episodeListFromDocument(response.asJsoup())
+    private fun episodesParse(response: Response): List<SEpisode> = episodeListFromDocument(response.asJsoup())
 
     private fun episodeListFromDocument(document: Document): List<SEpisode> = document.select("div.dt-se-list a.dt-se-item").map { element ->
         val epNumMatch = EPISODE_NUMBER_REGEX.find(element.select(".dt-se-title").text())
@@ -93,7 +86,7 @@ class HentaiMama :
 
     // Video Extractor
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val response = client.get(baseUrl + episode.url)
         val document = response.asJsoup()
 
@@ -131,7 +124,7 @@ class HentaiMama :
         return newList
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val (postId, optionNumber) = hoster.internalData.split("###")
 
         val body = FormBody.Builder()
@@ -223,7 +216,17 @@ class HentaiMama :
 
     // Details
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        anime = if (fetchDetails) detailsParse(client.get(getAnimeUrl(anime), headers)).apply { url = anime.url } else anime,
+        episodes = if (fetchEpisodes) fetchEpisodeList(anime) else episodes,
+    )
+
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
         return SAnime.create().apply {
             thumbnail_url = document.selectFirst("div.dsc-poster img")?.attr("src")
@@ -247,15 +250,6 @@ class HentaiMama :
         val document = client.get(url).asJsoup()
         return AnimesPage(animeListFromDocument(document), hasNextPage(document))
     }
-
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     // Settings
 

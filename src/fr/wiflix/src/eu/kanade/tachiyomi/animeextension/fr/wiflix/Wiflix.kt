@@ -8,11 +8,12 @@ import aniyomi.lib.vidhideextractor.VidHideExtractor
 import aniyomi.lib.vidoextractor.VidoExtractor
 import aniyomi.lib.voeextractor.VoeExtractor
 import aniyomi.lib.vudeoextractor.VudeoExtractor
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.datalifeengine.DataLifeEngine
 import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.parallelCatchingFlatMap
+import keiyoushi.annotation.Source
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Element
@@ -20,12 +21,8 @@ import org.jsoup.nodes.Element
 /**
  * Domain list: https://wiflix-news.site | https://ww1.wiflix-adresses.fun
  */
-class Wiflix :
-    DataLifeEngine(
-        "Wiflix",
-        "https://flemmix.best",
-        "fr",
-    ) {
+@Source
+abstract class Wiflix : DataLifeEngine() {
     override val categories = arrayOf(
         Pair("<Sélectionner>", ""),
         Pair("Séries", "/serie-en-streaming/"),
@@ -60,13 +57,13 @@ class Wiflix :
 
     // ============================== Popular ===============================
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/serie-en-streaming/page/$page/")
+    override fun popularRequest(page: Int): Request = GET("$baseUrl/serie-en-streaming/page/$page/")
 
     // ============================== Episodes ==============================
 
     override fun episodeListSelector(): String = ".hostsblock div:has(a[href*=https])"
 
-    override fun episodeListParse(response: Response): List<SEpisode> = super.episodeListParse(response).sort()
+    override fun episodesParse(response: Response): List<SEpisode> = super.episodesParse(response).sort()
 
     override fun episodeFromElement(element: Element): SEpisode = SEpisode.create().apply {
         episode_number = element.className().filter { it.isDigit() }.toFloat()
@@ -76,28 +73,38 @@ class Wiflix :
     }
 
     // ============================ Video Links =============================
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
-        val list = episode.url.split(",").filter { it.isNotBlank() }.parallelCatchingFlatMap {
-            with(it) {
-                when {
-                    contains("doods.pro") -> DoodExtractor(client).videosFromUrl(this)
-                    contains("vido.lol") -> VidoExtractor(client).videosFromUrl(this)
-                    contains("uqload.co") -> UqloadExtractor(client).videosFromUrl(this)
-                    contains("waaw1.tv") -> emptyList()
-                    contains("vudeo.co") -> VudeoExtractor(client).videosFromUrl(this)
-                    contains("streamvid.net") -> VidHideExtractor(client, headers).videosFromUrl(this)
-                    contains("upstream.to") -> UpstreamExtractor(client).videosFromUrl(this)
-                    contains("streamdav.com") -> StreamDavExtractor(client).videosFromUrl(this)
-                    contains("voe.sx") -> VoeExtractor(client, headers).videosFromUrl(this)
-                    else -> emptyList()
-                }
-            }
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = episode.url.split(",").filter { it.isNotBlank() }.map { url ->
+        Hoster(hosterUrl = url, hosterName = serverName(url))
+    }
+
+    private fun serverName(url: String): String = when {
+        "doods" in url -> "Dood"
+        "vido" in url -> "Vido"
+        "uqload" in url -> "Uqload"
+        "waaw" in url -> "WaaW"
+        "vudeo" in url -> "Vudeo"
+        "streamvid" in url -> "StreamVid"
+        "upstream" in url -> "Upstream"
+        "streamdav" in url -> "StreamDav"
+        "voe" in url -> "Voe"
+        else -> "Player"
+    }
+
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
+        val url = hoster.hosterUrl
+        val list = when {
+            "doods.pro" in url -> DoodExtractor(client).videosFromUrl(url)
+            "vido.lol" in url -> VidoExtractor(client).videosFromUrl(url)
+            "uqload.co" in url -> UqloadExtractor(client).videosFromUrl(url)
+            "waaw1.tv" in url -> emptyList()
+            "vudeo.co" in url -> VudeoExtractor(client).videosFromUrl(url)
+            "streamvid.net" in url -> VidHideExtractor(client, headers).videosFromUrl(url)
+            "upstream.to" in url -> UpstreamExtractor(client).videosFromUrl(url)
+            "streamdav.com" in url -> StreamDavExtractor(client).videosFromUrl(url)
+            "voe.sx" in url -> VoeExtractor(client, headers).videosFromUrl(url)
+            else -> emptyList()
         }
         if (list.isEmpty()) throw Exception("no player found")
         return list
     }
-
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
-
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
 }

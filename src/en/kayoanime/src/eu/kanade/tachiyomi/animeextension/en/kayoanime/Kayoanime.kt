@@ -8,13 +8,18 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.formatBytes
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -33,17 +38,10 @@ import org.jsoup.nodes.Element
 import uy.kohesive.injekt.injectLazy
 import java.security.MessageDigest
 
-class Kayoanime :
-    ParsedAnimeHttpLegacySource(),
+@Source
+abstract class Kayoanime :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Kayoanime"
-
-    override val id = 203922289858257167
-
-    override val baseUrl = "https://kayoanime.com"
-
-    override val lang = "en"
 
     // Used for loading anime
     private var infoQuery = ""
@@ -61,13 +59,15 @@ class Kayoanime :
 
     // ============================== Popular ===============================
 
-    override fun popularAnimeRequest(page: Int): Request = if (page == 1) {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
+
+    private fun popularRequest(page: Int): Request = if (page == 1) {
         infoQuery = ""
         max = ""
         latestPost = ""
         layout = ""
         settings = ""
-        currentReferer = "https://kayoanime.com/ongoing-animes/"
+        currentReferer = "$baseUrl/ongoing-animes/"
         GET("$baseUrl/ongoing-animes/")
     } else {
         val formBody = FormBody.Builder()
@@ -82,15 +82,15 @@ class Kayoanime :
         val formHeaders = headers.newBuilder()
             .add("Accept", "*/*")
             .add("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            .add("Host", "kayoanime.com")
-            .add("Origin", "https://kayoanime.com")
+            .add("Host", baseUrl.toHttpUrl().host)
+            .add("Origin", baseUrl)
             .add("Referer", currentReferer)
             .add("X-Requested-With", "XMLHttpRequest")
             .build()
         POST("$baseUrl/wp-admin/admin-ajax.php", body = formBody, headers = formHeaders)
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage = if (response.request.url.toString().endsWith("admin-ajax.php")) {
+    private fun popularParse(response: Response): AnimesPage = if (response.request.url.toString().endsWith("admin-ajax.php")) {
         val body = response.body.string()
         val rawParsed = json.decodeFromString<String>(body)
         val parsed = json.decodeFromString<PostResponse>(rawParsed)
@@ -124,33 +124,45 @@ class Kayoanime :
         AnimesPage(animes, hasNextPage)
     }
 
-    override fun popularAnimeSelector(): String = "ul#posts-container > li.post-item"
+    private fun popularAnimeSelector(): String = "ul#posts-container > li.post-item"
 
-    override fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
+    private fun popularAnimeFromElement(element: Element): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(element.selectFirst("a")!!.attr("href"))
         thumbnail_url = element.selectFirst("img[src]")?.attr("src") ?: ""
         title = element.selectFirst("h2.post-title")!!.text().substringBefore(" Episode")
     }
 
-    override fun popularAnimeNextPageSelector(): String = "div.pages-nav > a[data-text=load more]"
+    private fun popularAnimeNextPageSelector(): String = "div.pages-nav > a[data-text=load more]"
 
     // =============================== Latest ===============================
 
-    override fun latestUpdatesRequest(page: Int): Request = GET(baseUrl)
+    private fun latestRequest(page: Int): Request = GET(baseUrl)
 
-    override fun latestUpdatesSelector(): String = "ul.tabs:has(a:contains(Recent)) + div.tab-content li.widget-single-post-item"
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
 
-    override fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
+    private fun latestParse(response: Response): AnimesPage {
+        val document = response.asJsoup()
+        val animes = document.select(latestUpdatesSelector()).map { latestUpdatesFromElement(it) }
+        val nextPageSelector = latestUpdatesNextPageSelector()
+        val hasNextPage = nextPageSelector?.let { document.selectFirst(it) } != null
+        return AnimesPage(animes, hasNextPage)
+    }
+
+    private fun latestUpdatesSelector(): String = "ul.tabs:has(a:contains(Recent)) + div.tab-content li.widget-single-post-item"
+
+    private fun latestUpdatesFromElement(element: Element): SAnime = SAnime.create().apply {
         setUrlWithoutDomain(element.selectFirst("a")!!.attr("href"))
         thumbnail_url = element.selectFirst("img[src]")?.attr("src") ?: ""
         title = element.selectFirst("a.post-title")!!.text().substringBefore(" Episode")
     }
 
-    override fun latestUpdatesNextPageSelector(): String? = null
+    private fun latestUpdatesNextPageSelector(): String? = null
 
     // =============================== Search ===============================
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::popularParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         return if (page == 1) {
             infoQuery = ""
             max = ""
@@ -181,7 +193,7 @@ class Kayoanime :
                     GET(url)
                 }
 
-                else -> popularAnimeRequest(page)
+                else -> popularRequest(page)
             }
         } else {
             val formBody = FormBody.Builder()
@@ -196,22 +208,14 @@ class Kayoanime :
             val formHeaders = headers.newBuilder()
                 .add("Accept", "*/*")
                 .add("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                .add("Host", "kayoanime.com")
-                .add("Origin", "https://kayoanime.com")
+                .add("Host", baseUrl.toHttpUrl().host)
+                .add("Origin", baseUrl)
                 .add("Referer", currentReferer)
                 .add("X-Requested-With", "XMLHttpRequest")
                 .build()
             POST("$baseUrl/wp-admin/admin-ajax.php", body = formBody, headers = formHeaders)
         }
     }
-
-    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
-
-    override fun searchAnimeSelector(): String = throw UnsupportedOperationException()
-
-    override fun searchAnimeFromElement(element: Element): SAnime = throw UnsupportedOperationException()
-
-    override fun searchAnimeNextPageSelector(): String = throw UnsupportedOperationException()
 
     // ============================== Filters ===============================
 
@@ -260,7 +264,28 @@ class Kayoanime :
 
     // =========================== Anime Details ============================
 
-    override fun animeDetailsParse(document: Document): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            client.newCall(GET(getAnimeUrl(anime), headers)).awaitSuccess().use { response ->
+                updatedAnime = detailsParse(response.asJsoup()).apply { url = anime.url }
+            }
+        }
+        if (fetchEpisodes) {
+            client.newCall(GET(getAnimeUrl(anime), headers)).awaitSuccess().use { response ->
+                updatedEpisodes = episodesParse(response)
+            }
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun detailsParse(document: Document): SAnime {
         val moreInfo = document.select("div.toggle-content > ul > li").joinToString("\n") { it.text() }
         val realDesc = document.selectFirst("div.entry-content:has(div.toggle + div.clearfix + div.toggle:has(h3:contains(Information)))")?.let {
             it.selectFirst("div.toggle > div.toggle-content")!!.text() + "\n\n"
@@ -283,7 +308,7 @@ class Kayoanime :
     // ============================== Episodes ==============================
 
     // Lots of code borrowed from https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/googledrive.py under the `GoogleDriveFolderIE` class
-    override fun episodeListParse(response: Response): List<SEpisode> {
+    private fun episodesParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
         val episodeList = mutableListOf<SEpisode>()
 
@@ -424,13 +449,13 @@ class Kayoanime :
         .substringBefore("480p").substringBefore("720p").substringBefore("1080p")
         .replace("Download The Anime From Drive", "", true)
 
-    override fun episodeListSelector(): String = throw UnsupportedOperationException()
-
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
-
     // ============================ Video Links =============================
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = fetchVideos(episode).toHosterList()
+
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> = hoster.videoList.orEmpty()
+
+    private suspend fun fetchVideos(episode: SEpisode): List<Video> {
         val httpUrl = episode.url.toHttpUrl()
         val host = httpUrl.host
         return if (host == "drive.google.com") {
@@ -442,10 +467,6 @@ class Kayoanime :
             throw Exception("Unsupported url: ${episode.url}")
         }
     }
-
-    override fun videoListSelector(): String = throw UnsupportedOperationException()
-
-    override fun videoFromElement(element: Element): Video = throw UnsupportedOperationException()
 
     // ============================= Utilities ==============================
 
@@ -494,10 +515,10 @@ class Kayoanime :
 
         val script = doc.selectFirst("script:containsData(videodomain)")?.data()
             ?: doc.selectFirst("script:containsData(downloaddomain)")?.data()
-            ?: return listOf(Video(url, "Video", url))
+            ?: return listOf(Video(videoUrl = url, videoTitle = "Video"))
 
         if (script.contains("\"second_domain_for_dl\":false")) {
-            return listOf(Video(url, "Video", url))
+            return listOf(Video(videoUrl = url, videoTitle = "Video"))
         }
 
         val domainUrl = if (script.contains("videodomain", true)) {
@@ -516,7 +537,7 @@ class Kayoanime :
             domainUrl + url.toHttpUrl().encodedPath
         }
 
-        return listOf(Video(videoUrl, "Video", videoUrl))
+        return listOf(Video(videoUrl = videoUrl, videoTitle = "Video"))
     }
 
     @Serializable

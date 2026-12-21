@@ -13,20 +13,15 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.animestream.AnimeStream
+import keiyoushi.annotation.Source
 import keiyoushi.utils.tryParse
-import keiyoushi.utils.useAsJsoup
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.math.abs
 
-class AnimeKhor :
-    AnimeStream(
-        "en",
-        "AnimeKhor",
-        "https://animekhor.org",
-    ) {
+@Source
+abstract class AnimeKhor : AnimeStream() {
     // =========================== Anime Details ============================
 
     override fun animeDetailsParse(document: Document): SAnime = super.animeDetailsParse(document).apply {
@@ -35,11 +30,10 @@ class AnimeKhor :
 
     // ============================== Episodes ==============================
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val doc = response.useAsJsoup()
-        val episodes = doc.select(episodeListSelector()).map(::episodeFromElement)
+    override fun episodeListParse(document: Document): List<SEpisode> {
+        val episodes = document.select(episodeListSelector()).map(::episodeFromElement)
         val firstEp = episodes.firstOrNull() ?: return episodes
-        val latestUploadDate = doc.selectFirst("time[itemprop=dateModified]")?.attr("datetime")
+        val latestUploadDate = document.selectFirst("time[itemprop=dateModified]")?.attr("datetime")
             ?.let { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ENGLISH).tryParse(it) }
             ?: 0L
         if (latestUploadDate > 0L) {
@@ -66,7 +60,7 @@ class AnimeKhor :
     }
     private val vidHideExtractor by lazy { VidHideExtractor(client, headers) }
     private val vidaraExtractor by lazy { VidaraExtractor(client, headers) }
-    private val turboVidExtractor by lazy { TurboVidExtractor(client, headers) }
+    private val turboVidExtractor by lazy { TurboVidExtractor(client, headers, "$baseUrl/") }
 
     // ============================ Video Links =============================
 

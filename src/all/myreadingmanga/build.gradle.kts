@@ -1,0 +1,23 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+yuzono {
+    name = "MyReadingManga"
+    versionCode = 5
+    contentWarning = ContentWarning.NSFW
+    libVersion = "16"
+
+    listOf(
+        "ar", "id", "bg", "zh-hk", "zh", "zh-tw", "cs", "da", "en", "fil", "fi",
+        "nl", "fr", "de", "el", "he", "hi", "hu", "it", "ja", "ko", "ms", "no",
+        "pl", "pt-BR", "ro", "ru", "es", "sv", "th", "tr", "vi",
+    ).forEach {
+        source {
+            lang = it
+            baseUrl = "https://myreadingmanga.info"
+        }
+    }
+}

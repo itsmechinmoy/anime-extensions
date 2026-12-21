@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animeextension.en.gotaku
 
 import android.util.Base64
 import keiyoushi.utils.decodeHex
+import keiyoushi.utils.parseAs
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -9,6 +10,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -19,8 +21,8 @@ import kotlin.collections.toByteArray
 
 /**
  * Four contexts:
- *  1. API responses (?k=1 endpoints): AES-GCM under HKDF-SHA256(API_SEED, ∅, "api-seal|v1");
- *     wire = [0x01][12B IV][ct‖tag]; plaintext = zlib(JSON).
+ *  1. API responses (?k=N endpoints): AES-GCM under HKDF-SHA256(API_SEED, ∅, "api-seal|v1");
+ *     wire = [0x0${API_VERSION}][12B IV][ct‖tag]; plaintext = zlib(JSON).
  *  2. Manifest request: AES-GCM under raw MANIFEST_SEED; base64url(IV‖ct) of
  *     JSON{nonce, stamp}, placed in the URL path.
  *  3. Manifest response: AES-GCM under HKDF-SHA256(MANIFEST_SEED, salt=nonce,
@@ -30,17 +32,16 @@ import kotlin.collections.toByteArray
  *     the segment URL id) XORed over only the first `obf.segmentBytes` bytes.
  */
 object Crypto {
-    private val API_SEED = listOf(
-        203, 10, 122, 188, 182, 30, 245, 41, 26, 106, 139, 92, 56, 203, 90, 52,
-        167, 208, 189, 122, 150, 242, 60, 1, 70, 177, 253, 150, 158, 124, 253, 47,
+    val DEFAULT_API_SEED = listOf(
+        245, 12, 37, 205, 196, 251, 151, 76, 144, 170, 206, 118, 132, 56, 142, 90,
+        100, 82, 17, 23, 135, 123, 171, 138, 52, 45, 255, 15, 54, 144, 41, 7,
     ).map { it.toByte() }.toByteArray()
+
+    const val DEFAULT_API_VERSION = "11"
 
     private val MANIFEST_SEED = "458e5403c40a73332706df406193dd6b040a2ea97a6bb59b52b294a61006e6ef".decodeHex()
 
-    /** HKDF-SHA256(ikm=API_SEED, salt=∅, info="api-seal|v1", L=32) — derived once. */
-    private val apiKeySpec by lazy {
-        SecretKeySpec(hkdfSha256(API_SEED, ByteArray(0), "api-seal|v1".toByteArray(), 32), "AES")
-    }
+    fun getApiKeySpec(seed: ByteArray, info: String = "api-seal|v1"): SecretKeySpec = SecretKeySpec(hkdfSha256(seed, ByteArray(0), info.toByteArray(), 32), "AES")
 
     private val manifestKeySpec by lazy { SecretKeySpec(MANIFEST_SEED, "AES") }
 
@@ -49,21 +50,28 @@ object Crypto {
     // =========================== API responses ============================
 
     /**
-     * Decrypts a `?k=1` response body (raw bytes). Returns the inflated JSON
+     * Decrypts a `?k=N` response body (raw bytes). Returns the inflated JSON
      * text, or null on any failure. Defensively accepts a base64-text variant
      * of the wire format in case a proxy layer ever re-encodes the body.
      */
-    fun decryptInfo(body: ByteArray): String? {
-        val blob = if (body.isNotEmpty() && body[0] == 1.toByte()) {
+    fun decryptInfo(
+        body: ByteArray,
+        apiVersion: String = DEFAULT_API_VERSION,
+        apiSeed: ByteArray = DEFAULT_API_SEED,
+        hkdfInfo: String = "api-seal|v1",
+    ): String? {
+        val versionInt = apiVersion.toIntOrNull() ?: DEFAULT_API_VERSION.toInt()
+        val versionByte = versionInt.and(0xFF).toByte()
+        val blob = if (body.isNotEmpty() && (body[0] == versionByte || body[0].toInt().and(0xFF) == versionInt)) {
             body
         } else {
             b64UrlDecode(body.decodeToString()) ?: return null
         }
-        // 1 (version) + 12 (IV) + 16 (GCM tag) = 29 = empty payload
-        if (blob.size <= 29 || blob[0] != 1.toByte()) return null
+        if (blob.size <= 29 || (blob[0].toInt().and(0xFF) != versionInt)) return null
 
+        val keySpec = getApiKeySpec(apiSeed, hkdfInfo)
         val compressed = gcmDecrypt(
-            apiKeySpec,
+            keySpec,
             blob.copyOfRange(1, 13),
             blob.copyOfRange(13, blob.size),
         ) ?: return null
@@ -112,6 +120,163 @@ object Crypto {
         ) ?: return null
 
         return plain.toString(Charsets.UTF_8)
+    }
+
+    private fun decompressGzip(bytes: ByteArray): ByteArray? = try {
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { readBounded(it) }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun decompressZlib(bytes: ByteArray): ByteArray? = try {
+        InflaterInputStream(ByteArrayInputStream(bytes)).use { readBounded(it) }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Reads the stream fully, or returns null once [MAX_INFLATED_BYTES] is exceeded. */
+    private fun readBounded(input: java.io.InputStream): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n == -1) break
+            total += n
+            if (total > MAX_INFLATED_BYTES) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun tryDecompress(bytes: ByteArray): ByteArray {
+        if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
+            decompressGzip(bytes)?.let { return it }
+        }
+        if (bytes.size >= 2 && bytes[0] == 0x78.toByte()) {
+            decompressZlib(bytes)?.let { return it }
+        }
+        return bytes
+    }
+
+    private fun hasBinaryControlChars(text: String): Boolean {
+        for (ch in text) {
+            val code = ch.code
+            if (code < 32 && code != 9 && code != 10 && code != 13) return true
+        }
+        return false
+    }
+
+    fun isRealSubtitleText(text: String): Boolean {
+        if (text.length < 6) return false
+        val trimmed = text.removePrefix("\uFEFF").trim()
+        if (trimmed.startsWith("WEBVTT", ignoreCase = true) ||
+            trimmed.startsWith("[Script Info]", ignoreCase = true) ||
+            trimmed.startsWith("{\\rtf", ignoreCase = true)
+        ) {
+            return true
+        }
+        val sample = trimmed.take(300)
+        return !hasBinaryControlChars(sample) && (sample.contains(" --> ") || (sample.contains(":") && sample.contains(",")))
+    }
+
+    private fun srtTimestampsToVtt(text: String): String = text.lineSequence().joinToString("\n") { line ->
+        if (line.contains("-->")) {
+            line.replace(',', '.')
+        } else {
+            line
+        }
+    }
+
+    private fun formatSubtitleText(rawText: String): String {
+        val trimmed = rawText.removePrefix("\uFEFF").trim()
+        if (trimmed.startsWith("WEBVTT", ignoreCase = true) ||
+            trimmed.startsWith("[Script Info]", ignoreCase = true) ||
+            trimmed.startsWith("{\\rtf", ignoreCase = true)
+        ) {
+            return trimmed
+        }
+        return "WEBVTT\n\n" + srtTimestampsToVtt(trimmed)
+    }
+
+    fun decryptCaption(bodyString: String, nonce: ByteArray): String? {
+        val blob = b64UrlDecode(bodyString) ?: return null
+        if (blob.size < 12 + 16) return null
+
+        val iv = blob.copyOfRange(0, 12)
+        val ct = blob.copyOfRange(12, blob.size)
+
+        val candidateInfos = listOf(
+            "captions-resp|v1",
+            "manifest-resp|v1",
+        )
+
+        for (info in candidateInfos) {
+            val key = hkdfSha256(MANIFEST_SEED, nonce, info.toByteArray(), 32)
+            val plain = gcmDecrypt(SecretKeySpec(key, "AES"), iv, ct) ?: continue
+            val inflated = try {
+                inflate(plain)
+            } catch (_: Exception) {
+                null
+            } ?: plain.toString(Charsets.UTF_8)
+            val vtt = runCatching { inflated.parseAs<CaptionEnvelopeDto>().vtt }.getOrNull() ?: inflated
+            return formatSubtitleText(vtt)
+        }
+        return null
+    }
+
+    fun decryptCaption(
+        bodyBytes: ByteArray,
+        keySeed: String? = null,
+        segmentBytes: Int = 0,
+        url: String? = null,
+    ): String? {
+        if (bodyBytes.isEmpty()) return null
+
+        val processedBytes = if (!keySeed.isNullOrBlank() && segmentBytes > 0 && url != null) {
+            decryptCaptionWithSegmentObf(bodyBytes, keySeed, segmentBytes, url)
+        } else {
+            bodyBytes
+        }
+
+        val decompressedBytes = tryDecompress(processedBytes)
+        val rawText = runCatching { decompressedBytes.toString(Charsets.UTF_8).removePrefix("\uFEFF").trim() }.getOrNull()
+
+        if (rawText != null && isRealSubtitleText(rawText)) {
+            return formatSubtitleText(rawText)
+        }
+        return null
+    }
+
+    private fun decryptCaptionWithSegmentObf(
+        bodyBytes: ByteArray,
+        keySeed: String,
+        segmentBytes: Int,
+        url: String,
+    ): ByteArray {
+        val keySeedBytes = b64UrlDecode(keySeed) ?: return bodyBytes
+        for (fullPath in booleanArrayOf(true, false)) {
+            val cipher = Cipher.getInstance("AES/CTR/NoPadding").apply {
+                init(
+                    Cipher.ENCRYPT_MODE,
+                    SecretKeySpec(keySeedBytes, "AES"),
+                    IvParameterSpec(segmentCounter(url, fullPath)),
+                )
+            }
+            val n = minOf(bodyBytes.size, segmentBytes)
+            val head = bodyBytes.copyOfRange(0, n)
+            val keystream = cipher.update(ByteArray(n))
+            for (i in head.indices) {
+                head[i] = (head[i].toInt() xor keystream[i].toInt()).toByte()
+            }
+            val candidate = head + bodyBytes.copyOfRange(n, bodyBytes.size)
+            val decompressed = tryDecompress(candidate)
+            val text = runCatching { decompressed.toString(Charsets.UTF_8) }.getOrNull()
+            if (text != null && isRealSubtitleText(text)) {
+                return decompressed
+            }
+        }
+        return bodyBytes
     }
 
     // ============================= Segments ===============================

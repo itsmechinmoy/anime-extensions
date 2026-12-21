@@ -12,12 +12,17 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import kotlinx.serialization.json.Json
@@ -30,17 +35,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.nodes.Document
 import uy.kohesive.injekt.injectLazy
 
-class AnimeLatinoHD :
-    AnimeHttpLegacySource(),
+@Source
+abstract class AnimeLatinoHD :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "AnimeLatinoHD"
-
-    override val baseUrl = "https://www.animelatinohd.com"
-
-    override val lang = "es"
 
     override val supportsLatest = true
 
@@ -67,9 +68,11 @@ class AnimeLatinoHD :
         private val LANGUAGE_LIST = arrayOf("[LAT]", "[SUB]")
     }
 
-    override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/animes/populares")
+    private fun popularRequest(page: Int): Request = GET("$baseUrl/animes/populares")
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
+
+    private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animeList = mutableListOf<SAnime>()
         val url = response.request.url.toString().lowercase()
@@ -106,12 +109,27 @@ class AnimeLatinoHD :
         return AnimesPage(animeList, hasNextPage)
     }
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/animes?page=$page&status=1")
+    private fun latestRequest(page: Int) = GET("$baseUrl/animes?page=$page&status=1")
 
-    override fun latestUpdatesParse(response: Response) = popularAnimeParse(response)
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val document = response.asJsoup()
+    private fun latestParse(response: Response) = popularParse(response)
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+        val document = client.newCall(GET("$baseUrl${anime.url}", headers)).awaitSuccess().use { it.asJsoup() }
+        return SAnimeUpdate(
+            anime = if (fetchDetails) detailsParse(document).apply { url = anime.url } else anime,
+            episodes = if (fetchEpisodes) episodesFromDocument(document) else episodes,
+        )
+    }
+
+    private fun detailsParse(document: Document): SAnime {
         val newAnime = SAnime.create()
         document.select("script").forEach { script ->
             if (script.data().contains("{\"props\":{\"pageProps\":")) {
@@ -131,8 +149,7 @@ class AnimeLatinoHD :
         return newAnime
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        val document = response.asJsoup()
+    private fun episodesFromDocument(document: Document): List<SEpisode> {
         val episodeList = mutableListOf<SEpisode>()
         document.select("script").forEach { script ->
             if (script.data().contains("{\"props\":{\"pageProps\":")) {
@@ -166,7 +183,9 @@ class AnimeLatinoHD :
         return linkRegex.findAll(text).map { it.value.trim().removeSurrounding("\"") }.toList()
     }
 
-    override fun videoListParse(response: Response): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET("$baseUrl${episode.url}", headers)).awaitSuccess().use(::videoParse).toHosterList()
+
+    private fun videoParse(response: Response): List<Video> {
         val document = response.asJsoup()
         val videoList = mutableListOf<Video>()
         document.select("script").forEach { script ->
@@ -185,7 +204,7 @@ class AnimeLatinoHD :
                             GET(
                                 url = "https://api.animelatinohd.com/stream/${item["id"]!!.jsonPrimitive.content}",
                                 headers = headers.newBuilder()
-                                    .add("Referer", "https://www.animelatinohd.com/")
+                                    .add("Referer", "$baseUrl/")
                                     .add("authority", "api.animelatinohd.com")
                                     .add("upgrade-insecure-requests", "1")
                                     .build(),
@@ -225,11 +244,11 @@ class AnimeLatinoHD :
                                 }
 
                                 embedUrl.contains("od.lk") -> {
-                                    Video(url, language + "Od.lk", url).let(::listOf)
+                                    Video(videoUrl = url, videoTitle = language + "Od.lk").let(::listOf)
                                 }
 
                                 embedUrl.contains("cldup.com") -> {
-                                    Video(url, language + "CldUp", url).let(::listOf)
+                                    Video(videoUrl = url, videoTitle = language + "CldUp").let(::listOf)
                                 }
 
                                 else -> emptyList()
@@ -257,7 +276,7 @@ class AnimeLatinoHD :
         ).reversed()
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
         val stateFilter = filterList.find { it is StateFilter } as StateFilter
@@ -279,7 +298,9 @@ class AnimeLatinoHD :
         TypeFilter(),
     )
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
+
+    private fun searchParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animeList = mutableListOf<SAnime>()
         val hasNextPage = document.select("#__next > main > div > div[class*=\"Animes_paginate\"] a:last-child svg").any()

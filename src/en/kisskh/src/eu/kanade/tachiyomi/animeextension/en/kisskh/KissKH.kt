@@ -5,6 +5,7 @@ import android.util.LruCache
 import androidx.preference.PreferenceScreen
 import aniyomi.lib.playlistutils.PlaylistUtils
 import eu.kanade.tachiyomi.animeextension.BuildConfig
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -14,13 +15,14 @@ import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
-import keiyoushi.utils.LazyMutable
-import keiyoushi.utils.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.UrlUtils
 import keiyoushi.utils.addListPreference
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.delegate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingMapNotNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.tryParse
@@ -28,28 +30,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.seconds
 
-class KissKH : Source() {
-
-    override val name = "KissKH"
-
-    override val lang = "en"
+@keiyoushi.annotation.Source
+abstract class KissKH :
+    AniSource(),
+    ConfigurableAnimeSource {
 
     override val supportsLatest = true
 
-    override val client = network.client.newBuilder()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this
         .rateLimit(5)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+        .connectTimeout(30.seconds)
+        .readTimeout(30.seconds)
 
-    override var baseUrl: String
-        by preferences.delegate(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)
+    private val preferences by getPreferencesLazy()
 
     private val hideUnaired: Boolean
         get() = preferences.getBoolean(PREF_HIDE_UNAIRED_KEY, PREF_HIDE_UNAIRED_DEFAULT)
@@ -57,7 +58,9 @@ class KissKH : Source() {
     private val preferredQuality: String
         by preferences.delegate(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)
 
-    private var subDecryptor by LazyMutable { SubDecryptor(client, headers, baseUrl) }
+    // Built on each use, so a change of the mirror preference applies at once
+    private val subDecryptor: SubDecryptor
+        get() = SubDecryptor(client, headers, baseUrl)
 
     private val playlistUtils by lazy { PlaylistUtils(client, headers) }
 
@@ -67,8 +70,6 @@ class KissKH : Source() {
     private val countdownDateFormat by lazy {
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.ROOT)
     }
-
-    override val supportsRelatedAnimes = false
 
     // ============================== Popular ===============================
 
@@ -117,15 +118,27 @@ class KissKH : Source() {
 
     override fun getAnimeUrl(anime: SAnime): String = baseUrl + anime.url
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime = anime, episodes = episodes)
+
         val dto = fetchDramaDetails(anime)
-        return SAnime.create().apply {
-            dto.title?.let { title = it }
-            status = parseStatus(dto.status)
-            dto.description?.let { description = it }
-            dto.thumbnail?.let { thumbnail_url = it }
-            initialized = true
-        }
+        return SAnimeUpdate(
+            anime = if (fetchDetails) animeDetailsParse(dto, anime) else anime,
+            episodes = if (fetchEpisodes) episodesParse(dto) else episodes,
+        )
+    }
+
+    private fun animeDetailsParse(dto: DramaDetailDto, anime: SAnime): SAnime = SAnime.create().apply {
+        url = anime.url
+        dto.title?.let { title = it }
+        status = parseStatus(dto.status)
+        dto.description?.let { description = it }
+        dto.thumbnail?.let { thumbnail_url = it }
     }
 
     private suspend fun fetchDramaDetails(anime: SAnime): DramaDetailDto {
@@ -144,8 +157,7 @@ class KissKH : Source() {
 
     // ============================== Episodes ==============================
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val dto = fetchDramaDetails(anime)
+    private suspend fun episodesParse(dto: DramaDetailDto): List<SEpisode> {
         val type = dto.type
         val episodesCount = dto.episodesCount ?: 1
         val status = dto.status.orEmpty().lowercase(Locale.ROOT)
@@ -221,7 +233,7 @@ class KissKH : Source() {
 
     // =========================== Hosters & Videos ==========================
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val id = episode.url
         val videoDto = fetchEpisodeVideo(id)
 
@@ -246,7 +258,7 @@ class KissKH : Source() {
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val id = hoster.internalData
         val videoUrl = hoster.hosterUrl.takeIf(String::isNotBlank) ?: return emptyList()
 
@@ -362,18 +374,6 @@ class KissKH : Source() {
     // ============================= Preferences =============================
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        screen.addListPreference(
-            key = PREF_DOMAIN_KEY,
-            title = "Preferred domain",
-            entries = DOMAIN_ENTRIES,
-            entryValues = DOMAIN_VALUES,
-            default = PREF_DOMAIN_DEFAULT,
-            summary = "%s",
-        ) {
-            baseUrl = it
-            subDecryptor = SubDecryptor(client, headers, baseUrl)
-        }
-
         screen.addSwitchPreference(
             key = PREF_HIDE_UNAIRED_KEY,
             title = "Hide unaired episodes",
@@ -396,18 +396,6 @@ class KissKH : Source() {
     companion object {
         private const val PAGE_SIZE = 40
         private const val TYPE_COUNTDOWN = 2
-
-        private const val PREF_DOMAIN_KEY = "preferred_domain"
-        private val DOMAIN_ENTRIES = listOf(
-            "kisskh.ovh",
-            "kisskh.do",
-            "kisskh.co",
-            "kisskh.id",
-            "kisskh.la",
-            "kisskh.is",
-        )
-        private val DOMAIN_VALUES = DOMAIN_ENTRIES.map { "https://$it" }
-        private val PREF_DOMAIN_DEFAULT = DOMAIN_VALUES[0]
 
         private const val PREF_HIDE_UNAIRED_KEY = "pref_hide_unaired_episodes"
         private const val PREF_HIDE_UNAIRED_DEFAULT = true

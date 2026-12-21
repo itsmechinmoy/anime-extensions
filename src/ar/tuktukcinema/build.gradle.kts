@@ -1,0 +1,30 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+yuzono {
+    name = "Tuktuk Cinema"
+    versionCode = 16
+    contentWarning = ContentWarning.SAFE
+    libVersion = "16"
+
+    source {
+        name = "توك توك سينما"
+        lang = "ar"
+        baseUrl {
+            custom("https://tuktukcinema.top")
+        }
+    }
+}
+
+dependencies {
+    implementation(project(":lib:megamaxmultiserver"))
+    implementation(project(":lib:doodextractor"))
+    implementation(project(":lib:mixdropextractor"))
+    implementation(project(":lib:streamwishextractor"))
+    implementation(project(":lib:vidbomextractor"))
+    implementation(project(":lib:vidlandextractor"))
+    implementation(project(":lib:i18n"))
+}

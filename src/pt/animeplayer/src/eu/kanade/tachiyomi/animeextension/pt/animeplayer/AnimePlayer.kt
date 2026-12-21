@@ -5,25 +5,18 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.useAsJsoup
-import kotlinx.coroutines.runBlocking
+import keiyoushi.annotation.Source
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class AnimePlayer :
-    DooPlay(
-        "pt-BR",
-        "AnimePlayer",
-        "https://animeplayer.com.br",
-    ) {
+@Source
+abstract class AnimePlayer : DooPlay() {
 
     // ============================== Popular ===============================
     override fun popularAnimeSelector() = "div#archive-content article div.poster"
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/animes/")
+    override fun popularAnimeUrl(page: Int) = "$baseUrl/animes/page/$page/"
 
     override fun popularAnimeNextPageSelector() = "a > i#nextpagination"
 
@@ -34,9 +27,8 @@ class AnimePlayer :
 
     // =========================== Anime Details ============================
     override fun animeDetailsParse(document: Document) = SAnime.create().apply {
-        val doc = getRealAnimeDoc(document)
-        val content = doc.selectFirst("div#contenedor > div.data")!!
-        doc.selectFirst("div.sheader div.poster > img")!!.let {
+        val content = document.selectFirst("div#contenedor > div.data")!!
+        document.selectFirst("div.sheader div.poster > img")!!.let {
             thumbnail_url = it.getImageUrl()
             title = it.attr("alt").ifEmpty {
                 content.selectFirst("div.data > h1")!!.text()
@@ -49,7 +41,7 @@ class AnimePlayer :
     }
 
     // ============================== Episodes ==============================
-    override fun episodeListParse(response: Response) = super.episodeListParse(response).reversed()
+    override fun episodeListParse(document: Document) = super.episodeListParse(document).reversed()
 
     override fun getSeasonEpisodes(season: Element): List<SEpisode> {
         val seasonName = season.selectFirst("span.title")!!.text()
@@ -59,8 +51,6 @@ class AnimePlayer :
             }.onFailure { it.printStackTrace() }.getOrNull()
         }
     }
-
-    override fun episodeFromElement(element: Element): SEpisode = throw UnsupportedOperationException()
 
     override fun episodeFromElement(element: Element, seasonName: String) = SEpisode.create().apply {
         val epNum = element.selectFirst("div.episodiotitle p")!!.text()
@@ -78,22 +68,18 @@ class AnimePlayer :
     override val prefQualityValues = arrayOf("360p", "720p")
     override val prefQualityEntries = prefQualityValues
 
-    override fun videoListParse(response: Response): List<Video> {
-        val document = response.useAsJsoup()
-        val playerUrl = document
-            .selectFirst("div.playex iframe")
-            ?.absUrl("src")
-            ?.toHttpUrlOrNull()
-            ?: return emptyList()
+    override val playerOptionSelector = "div.playex iframe"
 
-        val quality = document
-            .selectFirst("span.qualityx")
-            ?.text()
-            ?.substringAfterLast(" ")
-            ?: "Default"
+    override fun playerName(player: Element): String = player.ownerDocument()
+        ?.selectFirst("span.qualityx")
+        ?.text()
+        ?.substringAfterLast(" ")
+        ?: "Default"
 
+    override suspend fun playerVideoList(player: Element, name: String, pageUrl: String): List<Video> {
+        val playerUrl = player.absUrl("src").toHttpUrlOrNull() ?: return emptyList()
         val url = playerUrl.queryParameter("link") ?: playerUrl.toString()
-        return runBlocking { runCatching { getVideosFromURL(url, quality) }.getOrElse { emptyList() } }
+        return getVideosFromURL(url, name)
     }
 
     private val bloggerExtractor by lazy { BloggerExtractor(client) }
@@ -101,7 +87,7 @@ class AnimePlayer :
     private suspend fun getVideosFromURL(url: String, quality: String): List<Video> = when {
         "cdn.animeson.com.br" in url -> {
             listOf(
-                Video(url, quality, url, headers),
+                Video(videoUrl = url, videoTitle = quality, headers = headers),
             )
         }
 

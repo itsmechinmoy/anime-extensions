@@ -9,9 +9,12 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.get
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.post
@@ -23,25 +26,23 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
 import java.text.Normalizer
-import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.seconds
 
-class AnimeToki : AnimeHttpSource() {
+@Source
+abstract class AnimeToki : AniSource() {
 
-    override val name = "AnimeToki"
-    override val baseUrl = "https://animetoki.com"
-    override val lang = "en"
     override val supportsLatest = true
 
-    override val client = network.client.newBuilder()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = this
         .addInterceptor(SessionWarmUpInterceptor())
         // Drive folder listings can take ~1min server-side to generate.
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+        .readTimeout(60.seconds)
 
     override fun headersBuilder(): okhttp3.Headers.Builder = okhttp3.Headers.Builder()
         .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0")
@@ -52,7 +53,9 @@ class AnimeToki : AnimeHttpSource() {
     private val workerFetchSemaphore = Semaphore(5)
 
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int): Request {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
+
+    private fun popularRequest(page: Int): Request {
         val url = baseUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("category")
             addPathSegment("anime-series")
@@ -82,7 +85,7 @@ class AnimeToki : AnimeHttpSource() {
 
     private fun popularAnimeNextPageSelector() = ".pages-nav .last-page a"
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    private fun popularParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val isFirstPage = !response.request.url.pathSegments.contains("page")
 
@@ -103,7 +106,9 @@ class AnimeToki : AnimeHttpSource() {
     }
 
     // =============================== Latest ===============================
-    override fun latestUpdatesRequest(page: Int): Request {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
+
+    private fun latestRequest(page: Int): Request {
         val url = baseUrl.toHttpUrl().newBuilder().apply {
             addPathSegment("category")
             addPathSegment("ongoing-anime")
@@ -115,7 +120,7 @@ class AnimeToki : AnimeHttpSource() {
         return GET(url.toString(), headers)
     }
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    private fun latestParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animes = document.select("li.post-item:has(a)").map { popularAnimeFromElement(it) }
         val hasNextPage = document.selectFirst(popularAnimeNextPageSelector()) != null
@@ -123,7 +128,9 @@ class AnimeToki : AnimeHttpSource() {
     }
 
     // =============================== Search ===============================
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val category = filters.filterIsInstance<AnimeTokiFilters.CategoryFilter>().firstOrNull()?.toUriPart() ?: ""
 
         val url = baseUrl.toHttpUrl().newBuilder().apply {
@@ -150,7 +157,7 @@ class AnimeToki : AnimeHttpSource() {
         return GET(url.toString(), headers)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun searchParse(response: Response): AnimesPage {
         val document = response.asJsoup()
         val animes = document.select(popularAnimeSelector()).map { popularAnimeFromElement(it) }
         val hasNextPage = document.selectFirst(popularAnimeNextPageSelector()) != null
@@ -158,7 +165,25 @@ class AnimeToki : AnimeHttpSource() {
     }
 
     // =========================== Anime Details ============================
-    override fun animeDetailsParse(response: Response): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            updatedAnime = client.get(baseUrl + anime.url, headers).use { detailsParse(it) }
+                .apply { url = anime.url }
+        }
+        if (fetchEpisodes) {
+            updatedEpisodes = fetchEpisodeList(anime)
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
         return SAnime.create().apply {
             title = document.selectFirst("h1.post-title.entry-title")!!.text()
@@ -200,12 +225,7 @@ class AnimeToki : AnimeHttpSource() {
     }
 
     // ============================== Episodes ==============================
-    // Fetched via getEpisodeList below (suspend network calls can't live in episodeListParse).
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> = coroutineScope {
+    private suspend fun fetchEpisodeList(anime: SAnime): List<SEpisode> = coroutineScope {
         val document = client.get(baseUrl + anime.url, headers).use { it.asJsoup() }
 
         val cloudLinks = document.select("a[href*=\"cloud.animetoki.com\"], a[href*=\"drive.animetoki.com\"]")
@@ -369,7 +389,7 @@ class AnimeToki : AnimeHttpSource() {
     }
 
     // ========================= Hosters & Videos =========================
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         // Episode urls are already direct stream/download urls, no hoster page to scrape.
         return listOf(
             Hoster(
@@ -379,7 +399,7 @@ class AnimeToki : AnimeHttpSource() {
         )
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val url = hoster.internalData
         val quality = hoster.hosterName
         return if (url.contains("cloud.animetoki.com") || url.contains("drive.animetoki.com")) {

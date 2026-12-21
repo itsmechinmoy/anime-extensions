@@ -8,33 +8,26 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.dooplay.DooPlay
-import eu.kanade.tachiyomi.network.GET
-import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.annotation.Source
+import keiyoushi.network.get
 import keiyoushi.utils.parseAs
-import keiyoushi.utils.useAsJsoup
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
-class AnimeQ :
-    DooPlay(
-        "pt-BR",
-        "AnimeQ",
-        "https://animeq.cloud",
-    ) {
+@Source
+abstract class AnimeQ : DooPlay() {
     // ============================== Popular ===============================
     override fun popularAnimeSelector() = "article.w_item_a > a, article.w_item_b > a"
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/anime", headers)
+    override fun popularAnimeUrl(page: Int) = "$baseUrl/anime"
 
     // =============================== Latest ===============================
     override fun latestUpdatesNextPageSelector() = "div.pagination > a.arrow_pag > i.fa-caret-right"
 
     // =============================== Search ===============================
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override fun searchAnimeUrl(page: Int, query: String, filters: AnimeFilterList): String {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val params = AnimeQFilters.getSearchParameters(filterList)
 
@@ -55,7 +48,7 @@ class AnimeQ :
             params.order?.let { addQueryParameter("order", it) }
         }.build()
 
-        return GET(url.toString(), headers)
+        return url.toString()
     }
 
     // =========================== Anime Details ============================
@@ -72,10 +65,9 @@ class AnimeQ :
         ?: ""
 
     override fun animeDetailsParse(document: Document): SAnime {
-        val doc = getRealAnimeDoc(document)
-        val sheader = doc.selectFirst("div.sheader")!!
+        val sheader = document.selectFirst("div.sheader")!!
         return SAnime.create().apply {
-            setUrlWithoutDomain(doc.location())
+            setUrlWithoutDomain(document.location())
             val posterImg = requireNotNull(sheader.selectFirst("div.poster > img"))
             thumbnail_url = posterImg.getImageUrl()
             title = posterImg.attr("alt").ifEmpty {
@@ -86,11 +78,11 @@ class AnimeQ :
                 .eachText()
                 .joinToString()
 
-            val info = doc.selectFirst("div#info") ?: return@apply
+            val info = document.selectFirst("div#info") ?: return@apply
             description = buildString {
-                append(doc.getDescription())
+                append(document.getDescription())
                 appendLine()
-                append(doc.getAlternativeTitle())
+                append(document.getAlternativeTitle())
                 additionalInfoItems.forEach { item ->
                     info.getInfo(item)?.let { value -> append(value) }
                 }
@@ -111,18 +103,11 @@ class AnimeQ :
     }
 
     // ============================ Video Links =============================
-    override fun videoListParse(response: Response): List<Video> {
-        val document = response.useAsJsoup()
-        val players = document.select("div.animeq-player__source[data-animeq-source]")
-        return players.parallelCatchingFlatMapBlocking(::getPlayerVideos)
-    }
+    override val playerOptionSelector = "div.animeq-player__source[data-animeq-source]"
 
-    private val bloggerExtractor by lazy { BloggerExtractor(client) }
-    private val universalExtractor by lazy { UniversalExtractor(client) }
-
-    private suspend fun getPlayerVideos(player: Element): List<Video> {
+    override fun playerName(player: Element): String {
         val sourceIndex = player.attr("data-animeq-source")
-        val name = (
+        return (
             player.selectFirst("iframe[title]")?.attr("title")
                 ?: player.closest("section.animeq-player")
                     ?.selectFirst("button[data-animeq-switch=$sourceIndex]")
@@ -137,8 +122,13 @@ class AnimeQ :
                     else -> this
                 }
             } ?: "Player"
+    }
 
-        val url = getPlayerUrl(player)
+    private val bloggerExtractor by lazy { BloggerExtractor(client) }
+    private val universalExtractor by lazy { UniversalExtractor(client) }
+
+    override suspend fun playerVideoList(player: Element, name: String, pageUrl: String): List<Video> {
+        val url = playerSourceUrl(player)
         if (url.isEmpty() || !url.startsWith("http")) return emptyList()
 
         val videos = when {
@@ -154,7 +144,7 @@ class AnimeQ :
                     .build()
 
                 return listOf(
-                    Video(videoUrl, name, videoUrl, videoHeaders),
+                    Video(videoUrl = videoUrl, videoTitle = name, headers = videoHeaders),
                 )
             }
             url.contains(".mp4", ignoreCase = true) || "stream.php" in url -> {
@@ -173,7 +163,7 @@ class AnimeQ :
         return videos
     }
 
-    private fun getPlayerUrl(player: Element): String {
+    private fun playerSourceUrl(player: Element): String {
         val iframe = player.selectFirst("iframe")
         val iframeUrl = iframe?.attr("abs:data-lazy-src")
             ?.takeIf { it.isNotBlank() && !it.startsWith("about:") }
@@ -193,7 +183,7 @@ class AnimeQ :
     private var hasFetchedGenresArray = false
 
     override val genreFilterHeader = "Apenas um tipo de filtro por vez"
-    override fun genresListRequest() = GET("$baseUrl/wp-json/wp/v2/genres?per_page=100&_fields[]=name&_fields[]=link")
+    override fun genresListUrl() = "$baseUrl/wp-json/wp/v2/genres?per_page=100&_fields[]=name&_fields[]=link"
 
     override fun getFilterList(): AnimeFilterList = if (hasFetchedGenresArray) {
         AnimeFilterList(
@@ -210,22 +200,16 @@ class AnimeQ :
         AnimeFilterList()
     }
 
-    @Synchronized
-    override fun fetchGenresList() {
-        if (hasFetchedGenresArray || !fetchGenres) return
+    override suspend fun fetchGenresList() {
+        if (hasFetchedGenresArray) return
 
-        runCatching {
-            client.newCall(genresListRequest())
-                .execute()
-                .parseAs<List<GenreDto>>()
-                .let(::genresListParse)
-                .let { items ->
-                    if (items.isNotEmpty()) {
-                        genresArray = items
-                        hasFetchedGenresArray = true
-                    }
-                }
-        }.onFailure { it.printStackTrace() }
+        val items = client.get(genresListUrl())
+            .parseAs<List<GenreDto>>()
+            .let(::genresListParse)
+        if (items.isNotEmpty()) {
+            genresArray = items
+            hasFetchedGenresArray = true
+        }
     }
 
     fun genresListParse(genres: List<GenreDto>): Array<Pair<String, String>> {
@@ -251,7 +235,7 @@ class AnimeQ :
                 .thenByDescending {
                     REGEX_QUALITY.find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 },
-        )
+        ).preferFirst { it.videoTitle.contains(quality) }
     }
 
     override fun Element.getImageUrl(): String {

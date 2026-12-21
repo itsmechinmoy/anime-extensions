@@ -1,19 +1,23 @@
 package eu.kanade.tachiyomi.animeextension.pt.anitube
 
-import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animeextension.pt.anitube.extractors.AnitubeExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.awaitSuccess
-import keiyoushi.utils.AnimeHttpLegacySource
-import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.CustomUrlPreferences
+import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.getPreferences
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.useAsJsoup
 import kotlinx.coroutines.async
@@ -28,20 +32,15 @@ import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-class Anitube :
-    AnimeHttpLegacySource(),
+@Source
+abstract class Anitube :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Anitube"
-
-    override val baseUrl: String
-        get() = preferences.getString(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)!!
-
-    override val lang = "pt-BR"
 
     override val supportsLatest = true
 
-    private val preferences by getPreferencesLazy {
+    // Not lazy, so a domain saved by the old setting moves before the generated baseUrl first reads the preferences
+    private val preferences = getPreferences {
         getString("preferred_quality", null)?.let {
             val newValue = when (it) {
                 "SD" -> "480p"
@@ -53,6 +52,7 @@ class Anitube :
                 .remove("preferred_quality")
                 .apply()
         }
+        CustomUrlPreferences.migrate(this, "preferred_domain", "https://www.anitube.vip")
     }
 
     override fun headersBuilder() = super.headersBuilder()
@@ -61,14 +61,14 @@ class Anitube :
 
     // ============================== Popular ===============================
     override suspend fun getPopularAnime(page: Int): AnimesPage {
-        val response = client.newCall(popularAnimeRequest(page)).awaitSuccess()
+        val response = client.newCall(popularRequest(page)).awaitSuccess()
         val document = response.useAsJsoup()
         val animes = document.select(popularAnimeSelector()).map(::popularAnimeFromElement)
         val hasNext = document.selectFirst(popularAnimeNextPageSelector()) != null
         return AnimesPage(animes, hasNext)
     }
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/anime/page/$page", headers)
+    private fun popularRequest(page: Int) = GET("$baseUrl/anime/page/$page", headers)
 
     private fun popularAnimeSelector() = "div.lista_de_animes div.ani_loop_item_img > a"
 
@@ -82,26 +82,22 @@ class Anitube :
     private fun popularAnimeNextPageSelector() = "div.pagination > a.current:not(:nth-last-child(2)) + a, " +
         "div.pagination:not(:has(.current)):not(:has(a:first-child + a + a:last-child)) > a:last-child"
 
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     // =============================== Latest ===============================
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        val response = client.newCall(latestUpdatesRequest(page)).awaitSuccess()
+        val response = client.newCall(latestRequest(page)).awaitSuccess()
         val document = response.useAsJsoup()
         val animes = document.select(latestUpdatesSelector()).map(::latestUpdatesFromElement)
         val hasNext = document.selectFirst(latestUpdatesNextPageSelector()) != null
         return AnimesPage(animes, hasNext)
     }
 
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/?page=$page", headers)
+    private fun latestRequest(page: Int) = GET("$baseUrl/?page=$page", headers)
 
     private fun latestUpdatesSelector() = "div.threeItensPerContent > div.epi_loop_item > a"
 
     private fun latestUpdatesFromElement(element: Element) = popularAnimeFromElement(element)
 
     private fun latestUpdatesNextPageSelector() = popularAnimeNextPageSelector()
-
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
 
     // =============================== Search ===============================
     override suspend fun getSearchAnime(
@@ -111,7 +107,7 @@ class Anitube :
     ): AnimesPage {
         if (query.startsWith("https://")) {
             val url = query.toHttpUrl()
-            if (url.host != baseUrl.toHttpUrl().host) {
+            if (url.host.removePrefix("www.") != baseUrl.toHttpUrl().host.removePrefix("www.")) {
                 throw Exception("Unsupported url")
             }
             if (url.pathSegments.size < 2) {
@@ -128,7 +124,7 @@ class Anitube :
                 .use(::searchAnimeByIdParse)
         }
 
-        val response = client.newCall(searchAnimeRequest(page, query, filters)).awaitSuccess()
+        val response = client.newCall(searchRequest(page, query, filters)).awaitSuccess()
         val document = response.useAsJsoup()
         val animes = document.select(searchAnimeSelector()).map(::searchAnimeFromElement)
         val hasNext = document.selectFirst(searchAnimeNextPageSelector()) != null
@@ -136,7 +132,7 @@ class Anitube :
     }
 
     private fun searchAnimeByIdParse(response: Response): AnimesPage {
-        val details = animeDetailsParse(response.useAsJsoup()).apply {
+        val details = detailsParse(response.useAsJsoup()).apply {
             setUrlWithoutDomain(response.request.url.toString())
             initialized = true
         }
@@ -146,7 +142,7 @@ class Anitube :
 
     override fun getFilterList(): AnimeFilterList = AnitubeFilters.FILTER_LIST
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val url: HttpUrl = if (query.isBlank()) {
             val params = AnitubeFilters.getSearchParameters(filters)
             val season = params.season
@@ -182,16 +178,29 @@ class Anitube :
     private fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
     private fun searchAnimeNextPageSelector() = popularAnimeNextPageSelector()
 
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-
     // =========================== Anime Details ============================
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
-        val response = client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess()
-        val doc = getRealDoc(response.useAsJsoup())
-        return animeDetailsParse(doc).apply { initialized = true }
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        var updatedAnime = anime
+        var updatedEpisodes = episodes
+        if (fetchDetails) {
+            updatedAnime = detailsParse(
+                getRealDoc(client.newCall(detailsRequest(anime)).awaitSuccess().useAsJsoup()),
+            ).apply { url = anime.url }
+        }
+        if (fetchEpisodes) {
+            updatedEpisodes = episodesParse(anime)
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
     }
 
-    private fun animeDetailsParse(document: Document) = SAnime.create().apply {
+    private fun detailsRequest(anime: SAnime) = GET(baseUrl + anime.url, headers)
+
+    private fun detailsParse(document: Document) = SAnime.create().apply {
         val content = document.selectFirst("div.anime_container_content")!!
         val infos = content.selectFirst("div.anime_infos")!!
 
@@ -214,10 +223,8 @@ class Anitube :
         }
     }
 
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
-
     // ============================== Episodes ==============================
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun episodesParse(anime: SAnime): List<SEpisode> {
         val response = client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess()
         var doc = getRealDoc(response.useAsJsoup())
         return buildList {
@@ -248,13 +255,11 @@ class Anitube :
             .let(DATE_FORMATTER::tryParse)
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-
     // ============================ Video Links =============================
     private val anitubeExtractor by lazy { AnitubeExtractor(headers, client, preferences) }
 
-    override suspend fun getVideoList(episode: SEpisode): List<Video> {
-        val response = client.newCall(GET(baseUrl + episode.url, headers)).awaitSuccess()
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
+        val response = client.newCall(videoRequest(episode)).awaitSuccess()
         val document = response.useAsJsoup()
 
         val videoElements = document
@@ -273,10 +278,10 @@ class Anitube :
                         .getOrElse { emptyList() }
                 }
             }.awaitAll().flatten()
-        }
+        }.toHosterList()
     }
 
-    override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
+    private fun videoRequest(episode: SEpisode) = GET(baseUrl + episode.url, headers)
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -287,21 +292,6 @@ class Anitube :
             entryValues = PREF_QUALITY_ENTRIES
             setDefaultValue(PREF_QUALITY_DEFAULT)
             summary = "%s"
-        }.also(screen::addPreference)
-
-        // Auth Code
-        EditTextPreference(screen.context).apply {
-            key = PREF_DOMAIN_KEY
-            title = PREF_DOMAIN_TITLE
-            setDefaultValue(PREF_DOMAIN_DEFAULT)
-            summary = getDomainPrefSummary()
-
-            setOnPreferenceChangeListener { _, newValue ->
-                val value = (newValue as String).trim().ifBlank { PREF_DOMAIN_DEFAULT }
-                preferences.edit().putString(key, value).apply()
-                summary = getDomainPrefSummary(value)
-                true
-            }
         }.also(screen::addPreference)
     }
 
@@ -345,22 +335,12 @@ class Anitube :
         )
     }
 
-    private fun getDomainPrefSummary(value: String? = null): String {
-        val domain = value ?: preferences.getString(PREF_DOMAIN_KEY, PREF_DOMAIN_DEFAULT)!!
-        return """$domain
- Para qualquer alteração ser aplicada, o reinício da app é necessário.
-        """.trimMargin()
-    }
-
     companion object {
         const val PREFIX_SEARCH = "id:"
         private val DATE_FORMATTER by lazy { SimpleDateFormat("dd/MM/yyyy", Locale.ROOT) }
 
         private const val ACCEPT_LANGUAGE = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"
 
-        private const val PREF_DOMAIN_KEY = "preferred_domain"
-        private const val PREF_DOMAIN_TITLE = "Domínio preferido (requer reinicialização da app)"
-        private const val PREF_DOMAIN_DEFAULT = "https://www.anitube.vip"
         private const val PREF_QUALITY_KEY = "preferred_quality_new"
         private const val PREF_QUALITY_TITLE = "Qualidade preferida"
         private const val PREF_QUALITY_DEFAULT = "720p"

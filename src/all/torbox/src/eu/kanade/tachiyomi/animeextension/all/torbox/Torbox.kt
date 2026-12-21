@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.animeextension.all.torbox
 import android.content.SharedPreferences
 import android.text.InputType
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.UnmeteredSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
@@ -12,13 +13,15 @@ import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import keiyoushi.utils.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.addEditTextPreference
 import keiyoushi.utils.addSetPreference
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.delegate
 import keiyoushi.utils.formatBytes
 import keiyoushi.utils.get
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
 import kotlinx.coroutines.async
@@ -28,21 +31,17 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okio.IOException
 
 @Suppress("unused")
-class Torbox :
-    Source(),
+@keiyoushi.annotation.Source
+abstract class Torbox :
+    AniSource(),
+    ConfigurableAnimeSource,
     UnmeteredSource {
-
-    override val baseUrl = "https://api.torbox.app"
-
-    override val lang = "all"
-
-    override val name = "Torbox"
 
     override val supportsLatest = true
 
-    override val versionId = 2
+    private val preferences by getPreferencesLazy()
 
-    override val client = network.client.newBuilder()
+    override fun okhttp3.OkHttpClient.Builder.configureClient(): okhttp3.OkHttpClient.Builder = this
         .addInterceptor { chain ->
             val request = chain.request()
             if ("token" in request.url.queryParameterNames) {
@@ -59,7 +58,6 @@ class Torbox :
 
             chain.proceed(authRequest)
         }
-        .build()
 
     // ============================== Popular ===============================
 
@@ -221,16 +219,24 @@ class Torbox :
 
     // =========================== Anime Details ============================
 
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
         val info = anime.url.parseAs<InfoDetailsDto>()
-        return getInfo(info.type, info.id).toSAnime(preferences.trimTitleInfo)
+        val infoData = if (fetchDetails || fetchEpisodes) getInfo(info.type, info.id) else null
+        return SAnimeUpdate(
+            anime = if (fetchDetails) infoData!!.toSAnime(preferences.trimTitleInfo).apply { url = anime.url } else anime,
+            episodes = if (fetchEpisodes) episodesParse(infoData!!) else episodes,
+        )
     }
 
     // ============================== Episodes ==============================
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        val info = anime.url.parseAs<InfoDetailsDto>()
-        val files = getInfo(info.type, info.id).files
+    private fun episodesParse(info: InfoDataDto): List<SEpisode> {
+        val files = info.files
 
         return files.reversed()
             .filter { if (preferences.filterVideos) it.mimetype.startsWith("video", true) else true }
@@ -258,7 +264,7 @@ class Torbox :
 
     // ============================ Video Links =============================
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val info = episode.url.parseAs<VideoDetailsDto>()
         val queryParameter = when (info.type) {
             TORRENT -> "torrent_id"

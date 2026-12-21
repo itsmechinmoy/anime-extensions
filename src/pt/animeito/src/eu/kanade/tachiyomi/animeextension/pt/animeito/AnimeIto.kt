@@ -5,17 +5,14 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.animestream.AnimeStream
+import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.utils.useAsJsoup
-import okhttp3.Response
+import okhttp3.CacheControl
 import org.jsoup.nodes.Element
 
-class AnimeIto :
-    AnimeStream(
-        "pt-BR",
-        "Animeito",
-        "https://animesonline.io",
-    ) {
+@Source
+abstract class AnimeIto : AnimeStream() {
 
     override val prefQualityValues = listOf("1080p", "720p", "480p", "360p", "240p")
 
@@ -23,29 +20,16 @@ class AnimeIto :
 
     override fun videoListSelector() = "ul.tabs_videos li"
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> = client.get(baseUrl + episode.url)
-        .use(::hosterListParse)
+    // The app loads each server through fetchVideoList, whose extractor may fall back to a WebView
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.get(getEpisodeUrl(episode), CacheControl.FORCE_NETWORK)
+        .useAsJsoup()
+        .let(::hosterListParse)
 
-    override fun hosterListParse(response: Response): List<Hoster> {
-        val episodeUrl = response.request.url.toString()
-        return response.useAsJsoup().select(videoListSelector()).map { element ->
-            Hoster(
-                hosterUrl = episodeUrl,
-                hosterName = element.text(),
-                internalData = element.attr("value"),
-            )
-        }
-    }
+    override fun getHosterData(element: Element): String = element.attr("value")
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
-        val url = getHosterUrl(hoster.internalData)
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
+        val url = getHosterUrl(hoster)
         return getVideoList(url, hoster.hosterName, hoster.hosterUrl)
-    }
-
-    override suspend fun getHosterUrl(element: Element): String {
-        val encodedData = element.attr("value")
-
-        return getHosterUrl(encodedData)
     }
 
     private val animeitoExtractor by lazy { AnimeItoExtractor(client, headers) }

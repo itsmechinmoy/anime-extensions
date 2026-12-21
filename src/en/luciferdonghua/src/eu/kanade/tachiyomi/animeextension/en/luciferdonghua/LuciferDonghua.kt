@@ -8,17 +8,14 @@ import aniyomi.lib.rumbleextractor.RumbleExtractor
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.multisrc.animestream.AnimeStream
+import keiyoushi.annotation.Source
 import keiyoushi.utils.addSetPreference
 import keiyoushi.utils.addSwitchPreference
 import keiyoushi.utils.delegate
-import okhttp3.Response
+import org.jsoup.nodes.Document
 
-class LuciferDonghua :
-    AnimeStream(
-        "en",
-        "LuciferDonghua",
-        "https://luciferdonghua.in",
-    ) {
+@Source
+abstract class LuciferDonghua : AnimeStream() {
 
     // ============================== Preferences ==============================
     override val prefQualityValues = listOf("2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p")
@@ -65,8 +62,8 @@ class LuciferDonghua :
 
     override fun getEpisodeNumber(epNum: String) = epNum.replace("[4K]", "").trim().substringBefore(" ").toFloatOrNull() ?: 0F
 
-    override fun episodeListParse(response: Response): List<SEpisode> {
-        var episodeList = super.episodeListParse(response)
+    override fun episodeListParse(document: Document): List<SEpisode> {
+        var episodeList = super.episodeListParse(document)
         if (preferences.ignorePreview && episodeList.size > 2) {
             episodeList = episodeList.sortedByDescending { it.episode_number }
             if (episodeList[0].date_upload < episodeList[1].date_upload) {

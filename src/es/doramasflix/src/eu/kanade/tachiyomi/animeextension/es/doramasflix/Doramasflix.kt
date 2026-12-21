@@ -22,6 +22,8 @@ import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -29,7 +31,9 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.AnimeHttpLegacySource
+import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.parseAs
@@ -44,18 +48,16 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import okhttp3.Response
+import org.jsoup.nodes.Document
 import uy.kohesive.injekt.injectLazy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class Doramasflix :
-    AnimeHttpLegacySource(),
+@Source
+abstract class Doramasflix :
+    AniSource(),
     ConfigurableAnimeSource {
-
-    override val name = "Doramasflix"
-
-    override val baseUrl = "https://doramasflix.in"
 
     private val apiUrl = "https://sv1.fluxcedene.net/api/gql"
 
@@ -63,8 +65,6 @@ class Doramasflix :
     // with other calculated strings, the milliseconds indicate the expiration date
     // of the token, so it was calculated to expire in 100 years.
     private val accessPlatform = "RxARncfg1S_MdpSrCvreoLu_SikCGMzE1NzQzODc3NjE2MQ=="
-
-    override val lang = "es"
 
     override val supportsLatest = true
 
@@ -99,17 +99,19 @@ class Doramasflix :
 
     private val preferences by getPreferencesLazy()
 
-    private val popularRequestHeaders = Headers.headersOf(
-        "authority", "sv1.fluxcedene.net",
-        "accept", "application/json, text/plain, */*",
-        "content-type", "application/json;charset=UTF-8",
-        "origin", "https://doramasflix.in",
-        "referer", "https://doramasflix.in/",
-        "platform", "doramasflix",
-        "authorization", "Bear",
-        "x-access-jwt-token", "",
-        "x-access-platform", accessPlatform,
-    )
+    private val popularRequestHeaders by lazy {
+        Headers.headersOf(
+            "authority", "sv1.fluxcedene.net",
+            "accept", "application/json, text/plain, */*",
+            "content-type", "application/json;charset=UTF-8",
+            "origin", baseUrl,
+            "referer", "$baseUrl/",
+            "platform", "doramasflix",
+            "authorization", "Bear",
+            "x-access-jwt-token", "",
+            "x-access-platform", accessPlatform,
+        )
+    }
 
     private fun externalOrInternalImg(url: String, isThumb: Boolean = false): String = if (url.contains("https")) {
         url
@@ -119,8 +121,7 @@ class Doramasflix :
         "https://image.tmdb.org/t/p/w500$url"
     }
 
-    override fun animeDetailsParse(response: Response): SAnime {
-        val document = response.asJsoup()
+    private fun detailsParse(document: Document): SAnime {
         val anime = SAnime.create()
 
         document.select("script").forEach { el ->
@@ -173,7 +174,28 @@ class Doramasflix :
         return anime
     }
 
-    override fun episodeListRequest(anime: SAnime): Request {
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
+        val updatedAnime = if (fetchDetails) {
+            client.newCall(GET("$baseUrl${anime.url}", headers)).awaitSuccess().use { detailsParse(it.asJsoup()) }
+                .apply { url = anime.url }
+        } else {
+            anime
+        }
+        val updatedEpisodes = if (fetchEpisodes) {
+            client.newCall(episodeRequest(anime)).awaitSuccess().use { episodesParse(it) }
+        } else {
+            episodes
+        }
+        return SAnimeUpdate(updatedAnime, updatedEpisodes)
+    }
+
+    private fun episodeRequest(anime: SAnime): Request {
         val id = anime.url.substringAfter("?id=")
         return if (anime.url.contains("peliculas-online")) {
             GET(baseUrl + anime.url)
@@ -187,7 +209,7 @@ class Doramasflix :
         }
     }
 
-    override fun episodeListParse(response: Response): List<SEpisode> = if (response.request.url.toString().contains("peliculas-online")) {
+    private suspend fun episodesParse(response: Response): List<SEpisode> = if (response.request.url.toString().contains("peliculas-online")) {
         listOf(
             SEpisode.create().apply {
                 episode_number = 1F
@@ -233,7 +255,9 @@ class Doramasflix :
         }
     }
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(latestRequest(page)).awaitSuccess().use(::latestParse)
+
+    private fun latestParse(response: Response): AnimesPage {
         val responseString = response.body.string()
         return when {
             responseString.contains("paginationMovie") -> parsePopularJson(responseString, "movie")
@@ -241,7 +265,7 @@ class Doramasflix :
         }
     }
 
-    override fun latestUpdatesRequest(page: Int): Request {
+    private fun latestRequest(page: Int): Request {
         val body = (
             "{\"operationName\":\"listDoramas\",\"variables\":{\"page\":$page,\"sort\":\"CREATEDAT_DESC\",\"perPage\":32,\"filter\":{\"isTVShow\":false}}," +
                 $$"\"query\":\"query listDoramas($page: Int, $perPage: Int, $sort: SortFindManyDoramaInput, $filter: FilterFindManyDoramaInput) {\\n  " +
@@ -255,7 +279,9 @@ class Doramasflix :
         return POST(apiUrl, popularRequestHeaders, body)
     }
 
-    override fun popularAnimeParse(response: Response): AnimesPage {
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(popularRequest(page)).awaitSuccess().use(::popularParse)
+
+    private fun popularParse(response: Response): AnimesPage {
         val responseString = response.body.string()
         return when {
             responseString.contains("paginationMovie") -> parsePopularJson(responseString, "movie")
@@ -316,7 +342,7 @@ class Doramasflix :
         else -> ""
     }
 
-    override fun popularAnimeRequest(page: Int): Request {
+    private fun popularRequest(page: Int): Request {
         val body = (
             "{\"operationName\":\"listDoramas\",\"variables\":{\"page\":$page,\"sort\":\"POPULARITY_DESC\",\"perPage\":32,\"filter\":{\"isTVShow\":false}}," +
                 $$"\"query\":\"query listDoramas($page: Int, $perPage: Int, $sort: SortFindManyDoramaInput, $filter: FilterFindManyDoramaInput) {\\n  " +
@@ -330,7 +356,7 @@ class Doramasflix :
         return POST(apiUrl, popularRequestHeaders, body)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage {
+    private fun searchParse(response: Response): AnimesPage {
         val responseString = response.body.string()
         return when {
             responseString.contains("searchDorama") -> parseSearchAnimeJson(responseString)
@@ -363,7 +389,9 @@ class Doramasflix :
         }
     }
 
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage = client.newCall(searchRequest(page, query, filters)).awaitSuccess().use(::searchParse)
+
+    private fun searchRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val filterList = if (filters.isEmpty()) getFilterList() else filters
         val genreFilter = filterList.find { it is GenreFilter } as GenreFilter
 
@@ -371,7 +399,7 @@ class Doramasflix :
             query.isNotBlank() -> searchQueryRequest(query)
             "peliculas" in genreFilter.toUriPart() -> popularMovieRequest(page)
             "variedades" in genreFilter.toUriPart() -> popularVarietiesRequest(page)
-            else -> popularAnimeRequest(page)
+            else -> popularRequest(page)
         }
     }
 
@@ -435,7 +463,9 @@ class Doramasflix :
 
     private fun String.toDate(): Long = runCatching { DATE_FORMATTER.parse(trim())?.time }.getOrNull() ?: 0L
 
-    override fun videoListParse(response: Response): List<Video> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> = client.newCall(GET("$baseUrl${episode.url}", headers)).awaitSuccess().use(::videosParse).toHosterList()
+
+    private fun videosParse(response: Response): List<Video> {
         val document = response.asJsoup()
         val jsonData = document.selectFirst("script:containsData({\"props\":{\"pageProps\":{)")!!.data()
         val apolloState = json.decodeFromString<JsonObject>(jsonData).jsonObject["props"]!!.jsonObject["pageProps"]!!.jsonObject["apolloState"]!!.jsonObject
