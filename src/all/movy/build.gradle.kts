@@ -6,18 +6,18 @@ plugins {
 
 yuzono {
     name = "Movy"
-    versionCode = 6
+    versionCode = 7
     contentWarning = ContentWarning.MIXED
     libVersion = "16"
 
     source {
         lang = "all"
-        baseUrl = "https://www.movy.sx"
+        baseUrl = "https://movy.sc"
     }
 
     deeplink {
-        host("movy.sx")
-        host("www.movy.sx")
+        host("movy.sc")
+        host("www.movy.sc")
         path("/movie/..*")
         path("/tv/..*")
     }
